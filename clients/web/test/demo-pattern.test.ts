@@ -760,3 +760,161 @@ test('MusicVisualizerEngine renders independent beat indicator color and glow in
   viz.renderToCanvas(null, 800, 300);
   viz.renderToCanvas(minimalCtx, 0, 300);
 });
+
+test('DemoSynthEngine uses Tone.js instruments with smooth envelopes, master dynamics, and monotonic scheduling', () => {
+  const nativeGains: Array<{ gain: { value: number; setTargetAtTime: (v: number) => void }; connections: unknown[] }> = [];
+  const rawCtx = {
+    currentTime: 2.0,
+    state: 'running',
+    destination: { kind: 'native-destination' },
+    createGain() {
+      const node = {
+        gain: {
+          value: 1,
+          setTargetAtTime(v: number) {
+            this.value = v;
+          },
+        },
+        connections: [] as unknown[],
+        connect(dest: unknown) {
+          this.connections.push(dest);
+          return dest;
+        },
+      };
+      nativeGains.push(node);
+      return node;
+    },
+    createMediaStreamDestination() {
+      return { stream: { id: 'tone-webrtc-stream' } };
+    },
+  };
+
+  class MockToneNode {
+    kind: string;
+    options: Record<string, unknown>;
+    connections: unknown[] = [];
+    setCalls: Array<Record<string, unknown>> = [];
+    triggers: unknown[][] = [];
+    started = false;
+    frequency = { value: 1000 };
+    Q = { value: 1 };
+
+    constructor(kind: string, options: Record<string, unknown> = {}) {
+      this.kind = kind;
+      this.options = options;
+    }
+    connect(dest: unknown) {
+      this.connections.push(dest);
+      return dest;
+    }
+    set(params: Record<string, unknown>) {
+      this.setCalls.push(params);
+    }
+    start() {
+      this.started = true;
+      return this;
+    }
+    triggerAttackRelease(...args: unknown[]) {
+      this.triggers.push(args);
+    }
+  }
+
+  const createdNodes: MockToneNode[] = [];
+  const makeCtor = (kind: string) =>
+    class extends MockToneNode {
+      constructor(a?: unknown, b?: unknown) {
+        const opts =
+          typeof a === 'object' && a !== null
+            ? (a as Record<string, unknown>)
+            : typeof b === 'object' && b !== null
+              ? (b as Record<string, unknown>)
+              : { value: a };
+        super(kind, opts);
+        createdNodes.push(this);
+      }
+    };
+
+  const mockTone = {
+    getContext: () => ({ rawContext: rawCtx }),
+    now: () => rawCtx.currentTime,
+    start: async () => {},
+    Gain: makeCtor('Gain'),
+    Filter: makeCtor('Filter'),
+    Compressor: makeCtor('Compressor'),
+    Limiter: makeCtor('Limiter'),
+    Distortion: makeCtor('Distortion'),
+    Chorus: makeCtor('Chorus'),
+    FeedbackDelay: makeCtor('FeedbackDelay'),
+    MonoSynth: makeCtor('MonoSynth'),
+    PolySynth: makeCtor('PolySynth'),
+    FMSynth: makeCtor('FMSynth'),
+    MembraneSynth: makeCtor('MembraneSynth'),
+    NoiseSynth: makeCtor('NoiseSynth'),
+    MetalSynth: makeCtor('MetalSynth'),
+  };
+
+  const synth = new DemoSynthEngine({ tone: mockTone });
+  const ctx = synth.ensureContext();
+  assert.equal(ctx, rawCtx, 'ensureContext must expose native AudioContext for mixer compatibility');
+  assert.equal(synth.isUsingTone(), true);
+  assert.equal(synth.getLocalMonitorBus(), nativeGains[0]);
+  assert.deepEqual(synth.getOutputMediaStream(), { id: 'tone-webrtc-stream' });
+
+  // Verify Tone master limiter feeds native synthBus
+  const limiter = createdNodes.find((n) => n.kind === 'Limiter');
+  assert.ok(limiter, 'Tone master limiter must be instantiated');
+  assert.equal(limiter.connections[0], nativeGains[0]);
+
+  // Verify Chorus is started for FM stereo warmth
+  const chorus = createdNodes.find((n) => n.kind === 'Chorus');
+  assert.ok(chorus?.started, 'FM chorus LFO must be started');
+
+  // Verify Acid 303 uses -24dB filter and fatsawtooth with smooth attack
+  const acid = createdNodes.find((n) => n.kind === 'MonoSynth');
+  assert.ok(acid);
+  assert.equal((acid.options.filter as { rolloff?: number })?.rolloff, -24);
+  assert.equal((acid.options.oscillator as { type?: string })?.type, 'fatsawtooth');
+  assert.ok(((acid.options.envelope as { attack?: number })?.attack ?? 0) >= 0.005);
+
+  // Trigger all 3 instruments + all 4 drum voices
+  synth.triggerNote('jam303', 36, 110, 0);
+  synth.triggerNote('jam303', 48, 120, 0); // Same timestamp must bump monotonically
+  synth.triggerNote('jam-fm', 69, 100, 0);
+  synth.triggerNote('jam909', 36, 125, 0); // Kick
+  synth.triggerNote('jam909', 38, 118, 0); // Snare
+  synth.triggerNote('jam909', 39, 120, 0); // Clap
+  synth.triggerNote('jam909', 42, 95, 0);  // Hi-hat
+
+  assert.equal(acid.triggers.length, 2);
+  assert.ok(
+    (acid.triggers[1][2] as number) > (acid.triggers[0][2] as number),
+    'rapid monophonic triggers must enforce strictly increasing Tone start times',
+  );
+
+  const fm = createdNodes.find((n) => n.kind === 'PolySynth');
+  assert.ok(fm);
+  assert.equal(fm.triggers.length, 1);
+  assert.ok(Math.abs((fm.triggers[0][0] as number) - 440) < 1e-6);
+
+  const membranes = createdNodes.filter((n) => n.kind === 'MembraneSynth');
+  const noises = createdNodes.filter((n) => n.kind === 'NoiseSynth');
+  const metal = createdNodes.find((n) => n.kind === 'MetalSynth');
+  assert.equal(membranes.length, 2, 'kick + snare body MembraneSynths');
+  assert.equal(noises.length, 2, 'snare wires + clap NoiseSynths');
+  assert.ok(metal, 'hi-hat MetalSynth');
+  assert.equal(membranes[0].triggers.length, 1, 'kick triggered');
+  assert.equal(membranes[1].triggers.length, 1, 'snare body triggered');
+  assert.equal(noises[0].triggers.length, 1, 'snare noise triggered');
+  assert.equal(noises[1].triggers.length, 1, 'clap noise triggered');
+  assert.equal(metal.triggers.length, 1, 'hi-hat triggered');
+
+  // CC updates propagate into Tone voice parameters
+  const prevAcidSets = acid.setCalls.length;
+  const prevFmSets = fm.setCalls.length;
+  synth.applyMidiCC(74, 100, false);
+  synth.applyMidiCC(71, 80, false);
+  synth.applyFmPatch({ fmIndex: 90, fmRatio: 60, attack: 30, decay: 70 });
+  assert.ok(acid.setCalls.length > prevAcidSets);
+  assert.ok(fm.setCalls.length > prevFmSets);
+});
+
