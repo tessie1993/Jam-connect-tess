@@ -65,6 +65,7 @@ export class Jam303App extends JamConnectApp {
       visualizerStrokeColor: '#62DF7D',
       visualizerBackgroundColor: '#151B24',
       defaultBpm: 124,
+      defaultKeyboardOctave: 2,
       patternCodec: jam303PatternCodec,
       presetStoragePrefix: 'jam303',
       noteBridge: {
@@ -332,6 +333,37 @@ export class Jam303App extends JamConnectApp {
       duration,
       time,
     );
+  }
+
+  override get keyboardOctave(): number {
+    return this.jam303Sequencer?.currentOctave ?? super.keyboardOctave;
+  }
+  override set keyboardOctave(value: number) {
+    if (!Number.isFinite(value)) return;
+    const clamped = Math.max(0, Math.min(4, Math.floor(value)));
+    super.keyboardOctave = clamped;
+    if (this.jam303Sequencer) {
+      this.jam303Sequencer.currentOctave = clamped;
+    }
+  }
+
+  override onKeyboardNoteDown(noteName: string, midiNote: number, velocity: number): void {
+    this.runWithAudio(
+      (now) => {
+        this.audioGraph.start303Note(noteName, velocity > 100, now, false);
+        this.sendLiveMidiNote(midiNote, velocity, true, 0);
+        this.jam303Sequencer.stepNoteClicked(noteName);
+      },
+      () => this.activeKeyboardNoteCount > 0,
+    );
+  }
+
+  override onKeyboardNoteUp(_noteName: string, midiNote: number): void {
+    if (this.activeKeyboardNoteCount === 0) {
+      const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
+      this.audioGraph.stop303Note(now);
+    }
+    this.sendLiveMidiNote(midiNote, 0, false, 0);
   }
 
   private async _initWebMidi(): Promise<void> {

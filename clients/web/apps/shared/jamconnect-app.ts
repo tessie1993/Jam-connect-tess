@@ -56,6 +56,122 @@ export function isPatternTargetCompatible(
   return dest?.patternSchema === localSchema;
 }
 
+const CHROMATIC_NOTE_NAMES = [
+  'C',
+  'C#',
+  'D',
+  'D#',
+  'E',
+  'F',
+  'F#',
+  'G',
+  'G#',
+  'A',
+  'A#',
+  'B',
+] as const;
+
+/**
+ * Standard DAW QWERTY-to-piano mapping (physical `KeyboardEvent.code` -> semitone offset from C).
+ * Home row (`A..;`) plays white keys; top row (`W, E, T, Y, U, O, P`) plays black keys.
+ */
+export const KEYBOARD_PIANO_SEMITONE_BY_CODE: Readonly<Record<string, number>> = {
+  KeyA: 0, // C
+  KeyW: 1, // C#
+  KeyS: 2, // D
+  KeyE: 3, // D#
+  KeyD: 4, // E
+  KeyF: 5, // F
+  KeyT: 6, // F#
+  KeyG: 7, // G
+  KeyY: 8, // G#
+  KeyH: 9, // A
+  KeyU: 10, // A#
+  KeyJ: 11, // B
+  KeyK: 12, // C (+1 oct)
+  KeyO: 13, // C# (+1 oct)
+  KeyL: 14, // D (+1 oct)
+  KeyP: 15, // D# (+1 oct)
+  Semicolon: 16, // E (+1 oct)
+};
+
+const KEYBOARD_PIANO_KEY_TO_CODE: Readonly<Record<string, string>> = {
+  a: 'KeyA',
+  w: 'KeyW',
+  s: 'KeyS',
+  e: 'KeyE',
+  d: 'KeyD',
+  f: 'KeyF',
+  t: 'KeyT',
+  g: 'KeyG',
+  y: 'KeyY',
+  h: 'KeyH',
+  u: 'KeyU',
+  j: 'KeyJ',
+  k: 'KeyK',
+  o: 'KeyO',
+  l: 'KeyL',
+  p: 'KeyP',
+  ';': 'Semicolon',
+  z: 'KeyZ',
+  x: 'KeyX',
+};
+
+export interface KeyboardPianoNote {
+  code: string;
+  midiNote: number;
+  noteName: string;
+  pitchClass: string;
+  octave: number;
+}
+
+/**
+ * Resolve a physical key code (e.g. `"KeyA"`, `"KeyW"`) and base octave into a
+ * MIDI note and scientific pitch name (e.g. `C3`, MIDI `48`).
+ */
+export function resolveKeyboardPianoNote(
+  code: string,
+  baseOctave: number,
+): KeyboardPianoNote | null {
+  const semitoneOffset = KEYBOARD_PIANO_SEMITONE_BY_CODE[code];
+  if (semitoneOffset === undefined) return null;
+  const clampedBase = Math.max(0, Math.min(7, Math.floor(baseOctave)));
+  const midiNote = Math.max(0, Math.min(127, (clampedBase + 1) * 12 + semitoneOffset));
+  const pitchClass = CHROMATIC_NOTE_NAMES[midiNote % 12];
+  const octave = Math.floor(midiNote / 12) - 1;
+  return {
+    code,
+    midiNote,
+    noteName: `${pitchClass}${octave}`,
+    pitchClass,
+    octave,
+  };
+}
+
+/**
+ * Resolve a normalized physical key code from a `KeyboardEvent`, falling back
+ * to `event.key` when synthetic events omit `code`.
+ */
+export function resolveKeyboardEventCode(
+  event: Pick<KeyboardEvent, 'code' | 'key'>,
+): string {
+  if (event.code) return event.code;
+  const normalized = typeof event.key === 'string' ? event.key.toLowerCase() : '';
+  return KEYBOARD_PIANO_KEY_TO_CODE[normalized] ?? '';
+}
+
+/**
+ * Returns true when the event target is an editable form control or
+ * contentEditable element where typing should not trigger piano notes.
+ */
+export function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  if (el.isContentEditable) return true;
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
 /**
  * Unified JamConnect-Rust base application class for Jam303, Jam909, and JamFM.
  *
@@ -113,6 +229,12 @@ export class JamConnectApp {
   private _activeAudioStreamTarget: number | null = null;
   private _pendingAudioStreamTarget: number | null = null;
   private _prevRole: ModalViewState['role'] = 'idle';
+  private _keyboardOctave: number;
+  private _activeKeyboardNotes = new Map<string, KeyboardPianoNote>();
+  private _keyboardListenersAttached = false;
+  private readonly _boundHandleKeyDown = (e: KeyboardEvent): void => this.handleKeyDown(e);
+  private readonly _boundHandleKeyUp = (e: KeyboardEvent): void => this.handleKeyUp(e);
+  private readonly _boundHandleWindowBlur = (): void => this.releaseAllKeyboardNotes();
 
   constructor(audioGraph: AudioGraphBase, profile: JamAppProfileConfig) {
     this.profile = profile;
@@ -123,6 +245,7 @@ export class JamConnectApp {
 
     this.themeColorName = profile.themeColorName || 'emerald';
     this._offlineBpm = profile.defaultBpm ?? 120;
+    this._keyboardOctave = Math.max(0, Math.min(7, Math.floor(profile.defaultKeyboardOctave ?? 3)));
     this.ccBridge = new ParameterCcBridge(this.audioGraph.params);
     this.controller = new JamConnectController();
 
@@ -952,6 +1075,147 @@ export class JamConnectApp {
     this._mirrorBpmToUiAndTone(this._offlineBpm);
     this.sequencer?.render();
     this.scheduler.start();
+    this._attachKeyboardListeners();
+  }
+
+  //// ------------------------
+  //// COMPUTER KEYBOARD PIANO
+  //// ------------------------
+  get keyboardOctave(): number {
+    return this._keyboardOctave;
+  }
+  set keyboardOctave(value: number) {
+    if (!Number.isFinite(value)) return;
+    this._keyboardOctave = Math.max(0, Math.min(7, Math.floor(value)));
+  }
+
+  get activeKeyboardNoteCount(): number {
+    return this._activeKeyboardNotes.size;
+  }
+
+  changeKeyboardOctave(delta: number): void {
+    this.keyboardOctave = this.keyboardOctave + delta;
+  }
+
+  private _attachKeyboardListeners(): void {
+    if (
+      this._keyboardListenersAttached ||
+      typeof window === 'undefined' ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return;
+    }
+    this._keyboardListenersAttached = true;
+    window.addEventListener('keydown', this._boundHandleKeyDown);
+    window.addEventListener('keyup', this._boundHandleKeyUp);
+    window.addEventListener('blur', this._boundHandleWindowBlur);
+  }
+
+  disposeKeyboardListeners(): void {
+    if (!this._keyboardListenersAttached) return;
+    this._keyboardListenersAttached = false;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('keydown', this._boundHandleKeyDown);
+      window.removeEventListener('keyup', this._boundHandleKeyUp);
+      window.removeEventListener('blur', this._boundHandleWindowBlur);
+    }
+    this.releaseAllKeyboardNotes();
+  }
+
+  handleKeyDown(event: KeyboardEvent): void {
+    if (event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) {
+      return;
+    }
+    if (isEditableEventTarget(event.target)) {
+      return;
+    }
+
+    const code = resolveKeyboardEventCode(event);
+    if (!code) return;
+
+    if (code === 'KeyZ') {
+      this.changeKeyboardOctave(-1);
+      return;
+    }
+    if (code === 'KeyX') {
+      this.changeKeyboardOctave(1);
+      return;
+    }
+
+    if (this._activeKeyboardNotes.has(code)) return;
+
+    const resolved = resolveKeyboardPianoNote(code, this.keyboardOctave);
+    if (!resolved) return;
+
+    this._activeKeyboardNotes.set(code, resolved);
+    this._syncPianoKeyHighlight(resolved.pitchClass);
+    const velocity = event.shiftKey ? 120 : 100;
+    this.onKeyboardNoteDown(resolved.noteName, resolved.midiNote, velocity);
+  }
+
+  handleKeyUp(event: KeyboardEvent): void {
+    const code = resolveKeyboardEventCode(event);
+    if (!code) return;
+
+    const active = this._activeKeyboardNotes.get(code);
+    if (!active) return;
+
+    this._activeKeyboardNotes.delete(code);
+    this._syncPianoKeyHighlight(active.pitchClass);
+    this.onKeyboardNoteUp(active.noteName, active.midiNote);
+  }
+
+  releaseAllKeyboardNotes(): void {
+    if (this._activeKeyboardNotes.size === 0) return;
+    const held = Array.from(this._activeKeyboardNotes.values());
+    this._activeKeyboardNotes.clear();
+    for (const note of held) {
+      this._syncPianoKeyHighlight(note.pitchClass);
+      this.onKeyboardNoteUp(note.noteName, note.midiNote);
+    }
+  }
+
+  protected runWithAudio(fn: (now: number) => void, shouldRun?: () => boolean): void {
+    const execute = (): void => {
+      if (shouldRun && !shouldRun()) return;
+      const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
+      fn(now);
+    };
+    if (this.audioGraph.isAudioStarted) {
+      execute();
+    } else {
+      void this.audioGraph.initializeAudio().then(execute);
+    }
+  }
+
+  private _syncPianoKeyHighlight(pitchClass: string): void {
+    if (typeof document === 'undefined') return;
+    const piano = document.getElementById('piano');
+    if (!piano) return;
+    const isPitchActive = Array.from(this._activeKeyboardNotes.values()).some(
+      (n) => n.pitchClass === pitchClass,
+    );
+    piano.querySelectorAll<HTMLButtonElement>('button.piano-note').forEach((btn) => {
+      if ((btn.textContent ?? '').trim() === pitchClass) {
+        btn.classList.toggle('active', isPitchActive);
+      }
+    });
+  }
+
+  onKeyboardNoteDown(noteName: string, midiNote: number, velocity: number): void {
+    this.runWithAudio(
+      (now) => {
+        this.audioGraph.onMidiNoteOn(1, noteName, velocity / 127, now);
+        this.sendLiveMidiNote(midiNote, velocity, true, 0);
+      },
+      () => this._activeKeyboardNotes.size > 0,
+    );
+  }
+
+  onKeyboardNoteUp(noteName: string, midiNote: number): void {
+    const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
+    this.audioGraph.onMidiNoteOff(1, noteName, now);
+    this.sendLiveMidiNote(midiNote, 0, false, 0);
   }
 
   drawStep(stepIdx: number, _time: number): void {
