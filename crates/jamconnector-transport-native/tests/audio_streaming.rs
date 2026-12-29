@@ -17,7 +17,7 @@ fn loopback_transport_config() -> NativeTransportConfig {
 }
 
 async fn recv_until<F>(
-    rx: &mut mpsc::UnboundedReceiver<AppEvent>,
+    rx: &mut mpsc::Receiver<AppEvent>,
     timeout: Duration,
     mut predicate: F,
 ) -> AppEvent
@@ -39,20 +39,16 @@ where
 
 async fn connect_guest_loopback(
     host: &NativeJamConnector,
-    host_events: &mut mpsc::UnboundedReceiver<AppEvent>,
+    host_events: &mut mpsc::Receiver<AppEvent>,
     guest_name: &str,
     app_type: &str,
-) -> (
-    PeerId,
-    NativeJamConnector,
-    mpsc::UnboundedReceiver<AppEvent>,
-) {
+) -> (PeerId, NativeJamConnector, mpsc::Receiver<AppEvent>) {
     let guest = NativeJamConnector::create_guest(
         GuestConfig::new(PeerConfig::new(guest_name, app_type, "1.0.0")),
         loopback_transport_config(),
     )
     .expect("create guest");
-    let mut guest_events = guest.subscribe_events_unbounded();
+    let mut guest_events = guest.subscribe_events_bounded();
 
     let (peer_id, invite_jc1) = host.create_invite().await.expect("create invite");
     assert!(
@@ -116,7 +112,7 @@ async fn native_host_as_mixer_opus_loopback_and_revocation() {
         loopback_transport_config(),
     )
     .expect("create host");
-    let mut host_events = host.subscribe_events_unbounded();
+    let mut host_events = host.subscribe_events_bounded();
     let mut host_audio = host.subscribe_audio_packets();
 
     let (guest_id, guest, mut guest_events) =
@@ -212,7 +208,7 @@ async fn native_guest_as_mixer_three_peer_opus_streaming() {
         loopback_transport_config(),
     )
     .expect("create host");
-    let mut host_events = host.subscribe_events_unbounded();
+    let mut host_events = host.subscribe_events_bounded();
 
     let (performer_id, performer, mut performer_events) =
         connect_guest_loopback(&host, &mut host_events, "Drum909", "jam909").await;

@@ -167,6 +167,7 @@ export class AudioMixerEngine {
     };
     this.channels = new Map();
     this.sampleBuffer = null;
+    this.spectrumBuffer = null;
     this.sinkContainer = null;
   }
 
@@ -176,10 +177,24 @@ export class AudioMixerEngine {
       if (!AudioCtx) {
         return null;
       }
-      this.ctx = new AudioCtx();
+      try {
+        this.ctx = new AudioCtx({ latencyHint: 'interactive', sampleRate: 48000 });
+      } catch {
+        this.ctx = new AudioCtx();
+      }
     }
-    if (this.ctx.state === 'suspended' && typeof this.ctx.resume === 'function') {
-      void this.ctx.resume();
+    if (
+      (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') &&
+      typeof this.ctx.resume === 'function'
+    ) {
+      try {
+        const res = this.ctx.resume();
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {});
+        }
+      } catch {
+        // Ignore synchronous resume errors.
+      }
     }
     if (!this.masterGain && typeof this.ctx.createGain === 'function') {
       this.masterGain = this.ctx.createGain();
@@ -564,9 +579,12 @@ export class AudioMixerEngine {
     if (!this.masterAnalyser || typeof this.masterAnalyser.getByteFrequencyData !== 'function') {
       return null;
     }
-    const bins = new Uint8Array(this.masterAnalyser.frequencyBinCount);
-    this.masterAnalyser.getByteFrequencyData(bins);
-    return bins;
+    const binCount = this.masterAnalyser.frequencyBinCount;
+    if (!this.spectrumBuffer || this.spectrumBuffer.length !== binCount) {
+      this.spectrumBuffer = new Uint8Array(binCount);
+    }
+    this.masterAnalyser.getByteFrequencyData(this.spectrumBuffer);
+    return this.spectrumBuffer;
   }
 
   destroy() {

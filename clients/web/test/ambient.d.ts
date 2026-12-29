@@ -89,4 +89,23 @@ declare module 'node:child_process' {
   ): string;
 }
 
+declare module 'node:http' {
+  export type IncomingHttpHeaders = Record<string, string | string[] | undefined>;
+  export interface IncomingMessage {
+    statusCode?: number;
+    headers: IncomingHttpHeaders;
+    setEncoding(encoding: 'utf8'): void;
+    on(event: 'data', listener: (chunk: string) => void): void;
+    on(event: 'end', listener: () => void): void;
+  }
+  export interface ClientRequest {
+    on(event: 'error', listener: (err: unknown) => void): void;
+    end(): void;
+  }
+  export function request(
+    options: { host: string; port: number; path: string; method: string },
+    callback: (res: IncomingMessage) => void,
+  ): ClientRequest;
+}
+
 declare module '*.mjs';

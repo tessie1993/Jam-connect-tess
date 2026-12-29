@@ -414,10 +414,17 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<WireEnvelope, CodecError> {
     Ok(envelope)
 }
 
+const MUSICAL_OPUS_FMTP: &str =
+    "minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=128000";
+
 /// Tune Opus SDP `a=fmtp` lines for low-latency stereo musical audio (`ADR-003`):
-/// ensures `minptime=10`, `useinbandfec=1`, `stereo=1`, `sprop-stereo=1`, and
-/// `maxaveragebitrate=128000` are present on every Opus payload type while preserving
-/// existing parameters and line endings.
+/// ensures `minptime=10` (or lower positive value), `useinbandfec=1`, `usedtx=0`
+/// (prevents gating synth tails and reverb), `stereo=1`, `sprop-stereo=1`, and
+/// `maxaveragebitrate>=128000` are enforced on every Opus payload type.
+///
+/// Keys are matched case-insensitively, suboptimal existing values are overridden,
+/// unrelated unknown fmtp parameters are preserved verbatim, and `cbr=1` is
+/// intentionally not forced so Opus VBR adapts naturally to dynamic musical content.
 pub fn prefer_musical_opus_sdp(sdp: &str) -> String {
     let line_ending = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
     let trailing_newline = sdp.ends_with('\n');
@@ -429,7 +436,7 @@ pub fn prefer_musical_opus_sdp(sdp: &str) -> String {
             && let Some((pt, codec)) = rest.split_once(' ')
         {
             let codec_lower = codec.to_ascii_lowercase();
-            if codec_lower.starts_with("opus/48000") {
+            if codec_lower == "opus/48000" || codec_lower.starts_with("opus/48000/") {
                 opus_pts.push(pt.to_string());
             }
         }
@@ -439,39 +446,22 @@ pub fn prefer_musical_opus_sdp(sdp: &str) -> String {
         return sdp.to_string();
     }
 
-    let required_params = [
-        ("minptime", "10"),
-        ("useinbandfec", "1"),
-        ("stereo", "1"),
-        ("sprop-stereo", "1"),
-        ("maxaveragebitrate", "128000"),
-    ];
-
     let mut seen_fmtp: Vec<String> = Vec::new();
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + opus_pts.len());
 
     for line in &lines {
-        if let Some(rest) = line.strip_prefix("a=fmtp:")
-            && let Some((pt, params)) = rest.split_once(' ')
-            && opus_pts.iter().any(|o| o == pt)
+        if let Some(rest) = line
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("a=fmtp:"))
+            .and_then(|_| line.get(7..))
         {
-            seen_fmtp.push(pt.to_string());
-            let mut merged: Vec<String> = params
-                .split(';')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(str::to_string)
-                .collect();
-
-            for (key, val) in required_params {
-                let prefix = format!("{key}=");
-                if !merged.iter().any(|p| p.starts_with(&prefix)) {
-                    merged.push(format!("{key}={val}"));
-                }
+            let (pt, params) = rest.split_once(' ').unwrap_or((rest, ""));
+            if opus_pts.iter().any(|o| o == pt) {
+                seen_fmtp.push(pt.to_string());
+                let tuned_params = tune_opus_fmtp_params(params);
+                out_lines.push(format!("a=fmtp:{pt} {tuned_params}"));
+                continue;
             }
-
-            out_lines.push(format!("a=fmtp:{pt} {}", merged.join(";")));
-            continue;
         }
         out_lines.push((*line).to_string());
     }
@@ -489,9 +479,7 @@ pub fn prefer_musical_opus_sdp(sdp: &str) -> String {
         final_lines.push(line);
         if let Some(pt) = missing_pt {
             seen_fmtp.push(pt.clone());
-            final_lines.push(format!(
-                "a=fmtp:{pt} minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000"
-            ));
+            final_lines.push(format!("a=fmtp:{pt} {MUSICAL_OPUS_FMTP}"));
         }
     }
 
@@ -500,6 +488,71 @@ pub fn prefer_musical_opus_sdp(sdp: &str) -> String {
         out.push_str(line_ending);
     }
     out
+}
+
+fn tune_opus_fmtp_params(params: &str) -> String {
+    const MANAGED_DEFAULTS: [(&str, &str); 6] = [
+        ("minptime", "10"),
+        ("useinbandfec", "1"),
+        ("usedtx", "0"),
+        ("stereo", "1"),
+        ("sprop-stereo", "1"),
+        ("maxaveragebitrate", "128000"),
+    ];
+
+    let mut seen = [false; 6];
+    let mut merged: Vec<String> = Vec::new();
+
+    for token in params.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let Some((raw_key, raw_val)) = token.split_once('=') else {
+            merged.push(token.to_string());
+            continue;
+        };
+        let key_lower = raw_key.trim().to_ascii_lowercase();
+        let val_trimmed = raw_val.trim();
+
+        let managed = match key_lower.as_str() {
+            "minptime" => Some((
+                0usize,
+                "minptime",
+                match val_trimmed.parse::<u32>() {
+                    Ok(n) if n > 0 && n <= 10 => val_trimmed,
+                    _ => "10",
+                },
+            )),
+            "useinbandfec" => Some((1usize, "useinbandfec", "1")),
+            "usedtx" => Some((2usize, "usedtx", "0")),
+            "stereo" => Some((3usize, "stereo", "1")),
+            "sprop-stereo" => Some((4usize, "sprop-stereo", "1")),
+            "maxaveragebitrate" => Some((
+                5usize,
+                "maxaveragebitrate",
+                match val_trimmed.parse::<u32>() {
+                    Ok(n) if n > 510_000 => "510000",
+                    Ok(n) if n >= 128_000 => val_trimmed,
+                    _ => "128000",
+                },
+            )),
+            _ => None,
+        };
+
+        if let Some((idx, canonical_key, canonical_val)) = managed {
+            if !seen[idx] {
+                seen[idx] = true;
+                merged.push(format!("{canonical_key}={canonical_val}"));
+            }
+        } else {
+            merged.push(token.to_string());
+        }
+    }
+
+    for (idx, (key, val)) in MANAGED_DEFAULTS.iter().enumerate() {
+        if !seen[idx] {
+            merged.push(format!("{key}={val}"));
+        }
+    }
+
+    merged.join(";")
 }
 
 #[cfg(test)]
@@ -668,13 +721,54 @@ mod tests {
         let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n";
         let tuned = prefer_musical_opus_sdp(sdp);
         assert!(tuned.contains(
-            "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000\r\n"
+            "a=fmtp:111 minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=128000\r\n"
         ));
 
         let sdp_no_fmtp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n";
         let tuned_inserted = prefer_musical_opus_sdp(sdp_no_fmtp);
         assert!(tuned_inserted.contains(
-            "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000\r\n"
+            "a=fmtp:111 minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=128000\r\n"
+        ));
+    }
+
+    #[test]
+    fn prefer_musical_opus_sdp_overrides_suboptimal_case_insensitively_and_is_idempotent() {
+        let sdp = concat!(
+            "v=0\r\n",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+            "a=rtpmap:111 OPUS/48000/2\r\n",
+            "a=fmtp:111 MinPtime=20;UseInbandFEC=0;USEDTX=1;Stereo=0;Sprop-Stereo=0;MaxAverageBitrate=32000;x-custom=keepme;STEREO=0\r\n",
+        );
+        let tuned = prefer_musical_opus_sdp(sdp);
+        assert_eq!(
+            tuned,
+            concat!(
+                "v=0\r\n",
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+                "a=rtpmap:111 OPUS/48000/2\r\n",
+                "a=fmtp:111 minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=128000;x-custom=keepme\r\n",
+            )
+        );
+        // Must be strictly idempotent.
+        assert_eq!(prefer_musical_opus_sdp(&tuned), tuned);
+        // Must not force cbr=1 blindly.
+        assert!(!tuned.contains("cbr=1"));
+
+        // Preserves already-better values (minptime=5, maxaveragebitrate=256000) and custom cbr=1.
+        let better_sdp =
+            "v=0\na=rtpmap:96 opus/48000/2\na=fmtp:96 minptime=5;maxaveragebitrate=256000;cbr=1\n";
+        let tuned_better = prefer_musical_opus_sdp(better_sdp);
+        assert_eq!(
+            tuned_better,
+            "v=0\na=rtpmap:96 opus/48000/2\na=fmtp:96 minptime=5;maxaveragebitrate=256000;cbr=1;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1\n"
+        );
+
+        // Invalid numeric values fall back to safe musical defaults.
+        let bad_nums =
+            "v=0\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=0;maxaveragebitrate=abc\r\n";
+        let tuned_bad = prefer_musical_opus_sdp(bad_nums);
+        assert!(tuned_bad.contains(
+            "a=fmtp:111 minptime=10;maxaveragebitrate=128000;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1\r\n"
         ));
     }
 
@@ -803,5 +897,41 @@ mod tests {
             decode_envelope(&min_bytes).expect("decode minimal PeerProfileUpdate"),
             minimal_env
         );
+    }
+
+    #[test]
+    fn prefer_musical_opus_sdp_checks_delimiter_fmtp_case_and_max_bitrate() {
+        let sdp = "\
+v=0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 99 111 112 113\r\n\
+a=rtpmap:99 opus/480000/2\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=FMTP:111 minptime=30;maxaveragebitrate=999999;usedtx=1\r\n\
+a=rtpmap:112 opus/48000\r\n\
+a=fmtp:112\r\n\
+a=rtpmap:113 opus/48000/2\r\n\
+a=fmtp:113 maxaveragebitrate=256000\r\n";
+
+        let tuned = prefer_musical_opus_sdp(sdp);
+        assert!(tuned.contains("a=rtpmap:99 opus/480000/2\r\n"));
+        assert!(!tuned.contains("a=fmtp:99"));
+        assert_eq!(
+            tuned
+                .lines()
+                .filter(|l| l.to_ascii_lowercase().starts_with("a=fmtp:111"))
+                .count(),
+            1
+        );
+        assert!(tuned.contains("a=fmtp:111 minptime=10;maxaveragebitrate=510000;usedtx=0;useinbandfec=1;stereo=1;sprop-stereo=1\r\n"));
+        assert_eq!(
+            tuned
+                .lines()
+                .filter(|l| l.to_ascii_lowercase().starts_with("a=fmtp:112"))
+                .count(),
+            1
+        );
+        assert!(tuned.contains(&format!("a=fmtp:112 {MUSICAL_OPUS_FMTP}\r\n")));
+        assert!(tuned.contains("a=fmtp:113 maxaveragebitrate=256000;minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1\r\n"));
+        assert_eq!(prefer_musical_opus_sdp(&tuned), tuned);
     }
 }

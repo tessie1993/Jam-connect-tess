@@ -13,6 +13,7 @@ export {
   type DisconnectReason,
   type GuestConfig,
   type HostConfig,
+  type IceServerConfig,
   type InitJamConnectorOptions,
   type InvitePayload,
   type JamConnectorConstructor,
@@ -43,8 +44,10 @@ export {
 export {
   JamConnectController,
   JamConnectModalElement,
+  mountSafeQrSvg,
   registerJamConnectModal,
   renderPeerRosterSafe,
+  sanitizeQrSvgNode,
   type ModalViewState,
   type ParamControlState,
   type RenderPeerRosterOptions,

@@ -770,3 +770,597 @@ async fn cors_options_and_chunked_post_bodies_work_and_enforce_size_cap() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn http_smuggling_and_malformed_headers_are_rejected() {
+    let server = start_server(test_config()).await;
+    let addr = server.local_addr();
+
+    // Both Transfer-Encoding and Content-Length -> 400 Bad Request (RFC 9112 §6.3)
+    let (status, resp) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Content-Length: 2\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(resp.contains("X-Content-Type-Options: nosniff"));
+    assert!(resp.contains("Cache-Control: no-store"));
+
+    // Duplicate Content-Length (conflicting) -> 400 Bad Request
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Content-Length: 2\r\n\
+         Content-Length: 5\r\n\
+         Connection: close\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Duplicate Content-Length (identical) -> 400 Bad Request
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Content-Length: 2\r\n\
+         Content-Length: 2\r\n\
+         Connection: close\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Signed Content-Length (+2) -> 400 Bad Request
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Content-Length: +2\r\n\
+         Connection: close\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Unsupported Transfer-Encoding values -> 501 Not Implemented
+    for te_value in ["gzip", "foo, chunked", "chunked, chunked"] {
+        let (status, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /v1/sessions HTTP/1.1\r\n\
+                 Host: 127.0.0.1\r\n\
+                 Transfer-Encoding: {te_value}\r\n\
+                 Connection: close\r\n\r\n0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(
+            status, 501,
+            "expected 501 for Transfer-Encoding: {te_value}"
+        );
+    }
+
+    // Multiple Transfer-Encoding headers -> 501 Not Implemented
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Transfer-Encoding: gzip\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 501);
+
+    // Whitespace before colon -> 400 Bad Request
+    let (status, _) = send_raw_http(
+        addr,
+        "GET /healthz HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         X-Bad : value\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Empty header name -> 400 Bad Request
+    let (status, _) = send_raw_http(
+        addr,
+        "GET /healthz HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         : value\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Control character (NUL / bare LF) in header value -> 400 Bad Request
+    let (status, _) = send_raw_http(
+        addr,
+        "GET /healthz HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         X-Ctrl: bad\0value\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    let (status, _) = send_raw_http(
+        addr,
+        "GET /healthz HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         X-Ctrl: bad\nInjected: 1\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Invalid chunked size (+2, -1) and malformed terminator -> 400 Bad Request
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         +2\r\n{}\r\n0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         -1\r\n0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         2\r\n{}\r\n0\r\nXX",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn x_forwarded_for_uses_right_most_ip_and_blocks_left_most_spoofing() {
+    let mut cfg = test_config();
+    cfg.trust_forwarded_for = true;
+    cfg.rate_limit_max_requests = 2;
+    cfg.rate_limit_window = Duration::from_secs(10);
+
+    let server = start_server(cfg).await;
+    let addr = server.local_addr();
+
+    // Two requests with different spoofed left-most IPs but same right-most proxy-appended IP
+    // share one bucket (203.0.113.5).
+    for spoof in ["1.2.3.4", "5.6.7.8"] {
+        let (status, _) = send_raw_http(
+            addr,
+            &format!(
+                "OPTIONS /v1/sessions HTTP/1.1\r\n\
+                 Host: 127.0.0.1\r\n\
+                 X-Forwarded-For: {spoof}, 203.0.113.5\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 204);
+    }
+
+    // 3rd request with a fresh spoofed left-most IP still maps to 203.0.113.5 -> 429!
+    let (status, resp) = send_raw_http(
+        addr,
+        "OPTIONS /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         X-Forwarded-For: 9.9.9.9, 203.0.113.5\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 429);
+    assert!(resp.contains("Retry-After:"));
+
+    // A different right-most IP gets its own independent bucket -> 204.
+    let (status, _) = send_raw_http(
+        addr,
+        "OPTIONS /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         X-Forwarded-For: 9.9.9.9, 198.51.100.42\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn options_preflight_is_rate_limited() {
+    let mut cfg = test_config();
+    cfg.rate_limit_max_requests = 2;
+    cfg.rate_limit_window = Duration::from_secs(10);
+
+    let server = start_server(cfg).await;
+    let addr = server.local_addr();
+
+    for _ in 0..2 {
+        let (status, _) = send_raw_http(
+            addr,
+            "OPTIONS /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 204);
+    }
+
+    let (status, resp) = send_raw_http(
+        addr,
+        "OPTIONS /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 429);
+    assert!(resp.contains("Retry-After:"));
+    assert!(resp.contains("X-Content-Type-Options: nosniff"));
+    assert!(resp.contains("Cache-Control: no-store"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cors_allowlist_echoes_allowed_origin_and_blocks_disallowed_origin() {
+    let mut cfg = test_config();
+    cfg.allowed_origins = vec!["https://app.jamconnect.local".to_string()];
+
+    let server = start_server(cfg).await;
+    let addr = server.local_addr();
+
+    // Allowed origin on OPTIONS gets echoed ACAO + Vary: Origin.
+    let (status, resp) = send_raw_http(
+        addr,
+        "OPTIONS /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Origin: https://app.jamconnect.local\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert!(resp.contains("Access-Control-Allow-Origin: https://app.jamconnect.local"));
+    assert!(resp.contains("Vary: Origin"));
+    assert!(resp.contains("X-Content-Type-Options: nosniff"));
+    assert!(resp.contains("Cache-Control: no-store"));
+
+    // Allowed origin on POST /v1/sessions works and echoes ACAO + Vary: Origin.
+    let jc1 =
+        compress_sdp_to_qr(SAMPLE_HOST_OFFER_SDP, CompactSdpKind::Offer).expect("compress JC1");
+    let body = format!("{{\"invite\":\"{jc1}\"}}");
+    let (status, resp) = send_raw_http(
+        addr,
+        &format!(
+            "POST /v1/sessions HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Origin: https://app.jamconnect.local\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert!(resp.contains("Access-Control-Allow-Origin: https://app.jamconnect.local"));
+    assert!(resp.contains("Vary: Origin"));
+
+    // Disallowed origin gets 403 without ACAO header, with Vary: Origin.
+    let (status, resp) = send_raw_http(
+        addr,
+        "OPTIONS /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Origin: https://evil.example.org\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(!resp.contains("Access-Control-Allow-Origin:"));
+    assert!(resp.contains("Vary: Origin"));
+
+    let (status, resp) = send_raw_http(
+        addr,
+        &format!(
+            "POST /v1/sessions HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Origin: https://evil.example.org\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(!resp.contains("Access-Control-Allow-Origin:"));
+    assert!(resp.contains("Vary: Origin"));
+
+    // Non-browser client without Origin header still succeeds, with Vary: Origin and no ACAO.
+    let (status, resp) = send_raw_http(
+        addr,
+        &format!(
+            "POST /v1/sessions HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert!(!resp.contains("Access-Control-Allow-Origin:"));
+    assert!(resp.contains("Vary: Origin"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn long_poll_concurrency_caps_reject_excess_and_release_slots() {
+    let mut cfg = test_config();
+    cfg.max_long_polls_per_session = 1;
+    cfg.max_long_polls_per_ip = 2;
+
+    let server = start_server(cfg).await;
+    let client = RelaySignalingClient::new(server.base_url()).expect("client");
+
+    let s1 = client
+        .publish_invite(SAMPLE_HOST_OFFER_SDP)
+        .await
+        .expect("s1");
+    let s2 = client
+        .publish_invite(SAMPLE_HOST_OFFER_SDP)
+        .await
+        .expect("s2");
+    let s3 = client
+        .publish_invite(SAMPLE_HOST_OFFER_SDP)
+        .await
+        .expect("s3");
+
+    // Start 1 long-poller on s1 and 1 on s2 (fills per-IP cap = 2, per-session cap = 1 on s1).
+    let c1 = RelaySignalingClient::new(server.base_url()).expect("c1");
+    let code_1 = s1.code.clone();
+    let secret_1 = s1.host_secret.clone();
+    let p1 = tokio::spawn(async move {
+        c1.poll_answers(&code_1, &secret_1, Duration::from_millis(2_000))
+            .await
+    });
+
+    let c2 = RelaySignalingClient::new(server.base_url()).expect("c2");
+    let code_2 = s2.code.clone();
+    let secret_2 = s2.host_secret.clone();
+    let p2 = tokio::spawn(async move {
+        c2.poll_answers(&code_2, &secret_2, Duration::from_millis(2_000))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Second concurrent poller on s1 hits per-session cap -> 429.
+    let err_session = client
+        .poll_answers(&s1.code, &s1.host_secret, Duration::from_millis(500))
+        .await
+        .expect_err("excess per-session long-poll must return 429");
+    assert!(matches!(err_session, RelayError::RateLimited { .. }));
+
+    // Poller on s3 hits per-IP cap (s1 + s2 = 2) -> 429.
+    let err_ip = client
+        .poll_answers(&s3.code, &s3.host_secret, Duration::from_millis(500))
+        .await
+        .expect_err("excess per-IP long-poll must return 429");
+    assert!(matches!(err_ip, RelayError::RateLimited { .. }));
+
+    // Waking s1 and s2 releases their slots cleanly.
+    client
+        .submit_answer(&s1.code, &s1.token, SAMPLE_GUEST_ANSWER_1_SDP)
+        .await
+        .expect("wake s1");
+    client
+        .submit_answer(&s2.code, &s2.token, SAMPLE_GUEST_ANSWER_2_SDP)
+        .await
+        .expect("wake s2");
+
+    assert_eq!(p1.await.expect("join p1").expect("p1 ok").len(), 1);
+    assert_eq!(p2.await.expect("join p2").expect("p2 ok").len(), 1);
+
+    // After release, long-polling on s1 and s3 works again.
+    let empty_1 = client
+        .poll_answers(&s1.code, &s1.host_secret, Duration::from_millis(40))
+        .await
+        .expect("s1 slot released");
+    assert!(empty_1.is_empty());
+
+    let empty_3 = client
+        .poll_answers(&s3.code, &s3.host_secret, Duration::from_millis(40))
+        .await
+        .expect("s3 IP slot released");
+    assert!(empty_3.is_empty());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn security_headers_are_present_on_health_and_api_responses() {
+    let server = start_server(test_config()).await;
+    let addr = server.local_addr();
+
+    let (status, resp) = send_raw_http(
+        addr,
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(resp.contains("X-Content-Type-Options: nosniff"));
+    assert!(resp.contains("Cache-Control: no-store"));
+
+    let (status, resp) = send_raw_http(
+        addr,
+        "GET /v1/sessions/ABCDEF HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert!(resp.contains("X-Content-Type-Options: nosniff"));
+    assert!(resp.contains("Cache-Control: no-store"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn long_poll_slots_are_released_immediately_on_client_tcp_disconnect() {
+    let mut cfg = test_config();
+    cfg.max_long_polls_per_session = 2;
+    cfg.max_long_polls_per_ip = 2;
+    cfg.rate_limit_max_requests = 100;
+
+    let server = start_server(cfg).await;
+    let addr = server.local_addr();
+    let client = RelaySignalingClient::new(server.base_url()).expect("client");
+    let session = client
+        .publish_invite(SAMPLE_HOST_OFFER_SDP)
+        .await
+        .expect("publish invite");
+
+    let poll_req = format!(
+        "GET /v1/sessions/{}/answers?wait_ms=1500 HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         X-JamConnect-Host-Secret: {}\r\n\
+         Connection: close\r\n\r\n",
+        session.code, session.host_secret
+    );
+
+    let mut s1 = TcpStream::connect(addr).await.expect("connect s1");
+    s1.write_all(poll_req.as_bytes()).await.expect("write s1");
+    let mut s2 = TcpStream::connect(addr).await.expect("connect s2");
+    s2.write_all(poll_req.as_bytes()).await.expect("write s2");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // While both sockets are open, a 3rd poll must hit the cap (429).
+    let (status_busy, _) =
+        send_raw_http(addr, &poll_req.replace("wait_ms=1500", "wait_ms=200")).await;
+    assert_eq!(status_busy, 429);
+
+    // Close both client sockets early; slots must free well before 1500ms expires.
+    drop(s1);
+    drop(s2);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (status_after, body_after) =
+        send_raw_http(addr, &poll_req.replace("wait_ms=1500", "wait_ms=100")).await;
+    assert_eq!(status_after, 200, "unexpected body: {body_after}");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_origin_headers_are_rejected_without_acao() {
+    let mut cfg = test_config();
+    cfg.allowed_origins = vec!["https://app.example".to_string()];
+
+    let server = start_server(cfg).await;
+    let addr = server.local_addr();
+
+    let (status, resp) = send_raw_http(
+        addr,
+        "GET /v1/sessions/UNKNOWN HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Origin: https://app.example\r\n\
+         Origin: https://evil.example\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(!resp.contains("Access-Control-Allow-Origin:"));
+    assert!(resp.contains("Vary: Origin"));
+
+    server.shutdown().await;
+
+    // Also verify default (empty allowlist) rejects duplicate Origin without emitting ACAO: *.
+    let open_server = start_server(test_config()).await;
+    let (status_open, resp_open) = send_raw_http(
+        open_server.local_addr(),
+        "GET /v1/sessions/UNKNOWN HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Origin: https://a.example\r\n\
+         Origin: https://b.example\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status_open, 403);
+    assert!(!resp_open.contains("Access-Control-Allow-Origin:"));
+    open_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_without_framing_returns_411_and_strict_request_line_and_chunked_edges_return_400() {
+    let server = start_server(test_config()).await;
+    let addr = server.local_addr();
+
+    // POST with body bytes in the same packet but no Content-Length or Transfer-Encoding -> 411.
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(status, 411);
+
+    // Double space in request line -> 400.
+    let (status, _) = send_raw_http(
+        addr,
+        "GET  /healthz  HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Non-breaking space in request line -> 400.
+    let (status, _) = send_raw_http(
+        addr,
+        "GET\u{00a0}/healthz\u{00a0}HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Leading space before chunk size -> 400.
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         \x202\r\n{}\r\n0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Chunk size overflowing usize+2 -> 400 (not 413).
+    let (status, _) = send_raw_http(
+        addr,
+        "POST /v1/sessions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         FFFFFFFFFFFFFFFF\r\n",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    server.shutdown().await;
+}

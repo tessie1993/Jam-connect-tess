@@ -22,7 +22,7 @@ fn loopback_transport_config() -> NativeTransportConfig {
 }
 
 async fn recv_until<F>(
-    rx: &mut mpsc::UnboundedReceiver<AppEvent>,
+    rx: &mut mpsc::Receiver<AppEvent>,
     timeout: Duration,
     mut predicate: F,
 ) -> AppEvent
@@ -90,8 +90,8 @@ async fn loopback_host_guest_full_session_lifecycle() {
         NativeJamConnector::create_guest(GuestConfig::new(guest_peer), loopback_transport_config())
             .expect("create guest");
 
-    let mut host_events = host.subscribe_events_unbounded();
-    let mut guest_events = guest.subscribe_events_unbounded();
+    let mut host_events = host.subscribe_events_bounded();
+    let mut guest_events = guest.subscribe_events_bounded();
     let mut guest_broadcast = guest.subscribe_events();
 
     let mut host_midi = host.take_midi_consumer().expect("host midi consumer");
@@ -451,8 +451,8 @@ async fn guest_graceful_disconnect_notifies_host_and_event_callback() {
         callback_count_ref.fetch_add(1, Ordering::Relaxed);
     });
 
-    let mut host_events = host.subscribe_events_unbounded();
-    let mut guest_events = guest.subscribe_events_unbounded();
+    let mut host_events = host.subscribe_events_bounded();
+    let mut guest_events = guest.subscribe_events_bounded();
 
     let (guest_peer_id, invite_jc1) = host.create_invite().await.expect("create invite");
     let answer_ja1 = guest
@@ -515,9 +515,9 @@ async fn loopback_multi_guest_routing_and_permissions() {
     )
     .expect("create guest B");
 
-    let mut host_events = host.subscribe_events_unbounded();
-    let mut guest_a_events = guest_a.subscribe_events_unbounded();
-    let mut guest_b_events = guest_b.subscribe_events_unbounded();
+    let mut host_events = host.subscribe_events_bounded();
+    let mut guest_a_events = guest_a.subscribe_events_bounded();
+    let mut guest_b_events = guest_b.subscribe_events_bounded();
     let mut guest_b_midi = guest_b.take_midi_consumer().expect("guest B midi");
 
     let (peer_a, invite_a) = host.create_invite().await.expect("invite A");

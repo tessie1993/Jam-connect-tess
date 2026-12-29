@@ -142,6 +142,7 @@ export class BrowserQrScanner {
   private stream: MediaStream | null = null;
   private rafId: number | null = null;
   private running = false;
+  private scanGeneration = 0;
   private customDecoder: QrFrameDecoder | null;
   private fallbackDecoder: QrFrameDecoder | null;
   private fallbackLoader: (() => Promise<QrFrameDecoder | null>) | null;
@@ -192,6 +193,7 @@ export class BrowserQrScanner {
     onError?: (message: string) => void,
   ): Promise<void> {
     this.stop(videoElement);
+    const gen = ++this.scanGeneration;
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       onError?.('Camera unavailable in this browser. Paste the invite/answer text instead.');
@@ -209,25 +211,41 @@ export class BrowserQrScanner {
     }
 
     const fallback = detector ? null : await this.resolveFallbackDecoder();
+    if (this.scanGeneration !== gen) {
+      return;
+    }
     if (!detector && !fallback) {
       onError?.('QR decoding is unavailable in this browser. Paste the text payload instead.');
       return;
     }
 
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'environment' },
         audio: false,
       });
-      videoElement.srcObject = this.stream;
+      if (this.scanGeneration !== gen) {
+        for (const track of mediaStream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+      this.stream = mediaStream;
+      videoElement.srcObject = mediaStream;
       videoElement.playsInline = true;
       await videoElement.play();
+      if (this.scanGeneration !== gen) {
+        for (const track of mediaStream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       this.running = true;
 
       let lastFallbackDecodeAt = -Infinity;
 
       const scanFrame = async () => {
-        if (!this.running) {
+        if (!this.running || this.scanGeneration !== gen) {
           return;
         }
         try {
@@ -235,6 +253,9 @@ export class BrowserQrScanner {
           if (videoElement.readyState >= 2) {
             if (detector) {
               const codes = await detector.detect(videoElement);
+              if (!this.running || this.scanGeneration !== gen) {
+                return;
+              }
               decoded = codes.find((c) => c.rawValue)?.rawValue ?? null;
             } else if (fallback) {
               const now =
@@ -244,10 +265,13 @@ export class BrowserQrScanner {
               if (now - lastFallbackDecodeAt >= this.frameIntervalMs) {
                 lastFallbackDecodeAt = now;
                 decoded = await fallback(videoElement);
+                if (!this.running || this.scanGeneration !== gen) {
+                  return;
+                }
               }
             }
           }
-          if (decoded && this.running) {
+          if (decoded && this.running && this.scanGeneration === gen) {
             this.stop(videoElement);
             onDecoded(decoded);
             return;
@@ -255,7 +279,7 @@ export class BrowserQrScanner {
         } catch {
           // Ignore transient per-frame decode errors.
         }
-        if (this.running && typeof requestAnimationFrame === 'function') {
+        if (this.running && this.scanGeneration === gen && typeof requestAnimationFrame === 'function') {
           this.rafId = requestAnimationFrame(() => {
             void scanFrame();
           });
@@ -264,12 +288,15 @@ export class BrowserQrScanner {
 
       void scanFrame();
     } catch {
-      this.stop(videoElement);
-      onError?.('Camera permission denied or unavailable. Paste the invite/answer text instead.');
+      if (this.scanGeneration === gen) {
+        this.stop(videoElement);
+        onError?.('Camera permission denied or unavailable. Paste the invite/answer text instead.');
+      }
     }
   }
 
   stop(videoElement?: HTMLVideoElement | null): void {
+    this.scanGeneration += 1;
     this.running = false;
     if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.rafId);

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import type { GuestConfig, HostConfig, IceServerConfig } from '../src/types.ts';
 import {
   BrowserQrScanner,
   JamConnectController,
@@ -1167,4 +1168,34 @@ test('JamConnectController tracks param control request, accept, decline, revoke
     { method: 'revokeParamControl', args: [0] },
     { method: 'respondParamControl', args: [3, true] },
   ]);
+});
+
+test('HostConfig and GuestConfig accept legacy string[] and structured TURN IceServerConfig entries', () => {
+  const turnSingle: IceServerConfig = {
+    urls: 'turn:turn.example.com:3478',
+    username: 'jam-user',
+    credential: 'ephemeral-password',
+  };
+  const turnMulti: IceServerConfig = {
+    urls: ['turn:turn.example.com:3478?transport=udp', 'turns:turn.example.com:443?transport=tcp'],
+    username: 'jam-user-2',
+    credential: 'ephemeral-password-2',
+  };
+  const hostCfg: HostConfig = {
+    displayName: 'Host',
+    appType: 'jam303',
+    iceServers: ['stun:stun.l.google.com:19302', turnSingle, turnMulti],
+    jitterBufferTargetMs: 25,
+  };
+  const guestCfg: GuestConfig = {
+    displayName: 'Guest',
+    appType: 'jam909',
+    iceServers: ['stun:stun.l.google.com:19302'],
+    jitterBufferTargetMs: null,
+  };
+
+  assert.equal(hostCfg.iceServers?.length, 3);
+  assert.equal(hostCfg.jitterBufferTargetMs, 25);
+  assert.equal(guestCfg.iceServers?.[0], 'stun:stun.l.google.com:19302');
+  assert.equal(guestCfg.jitterBufferTargetMs, null);
 });

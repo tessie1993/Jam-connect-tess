@@ -41,10 +41,11 @@ pub use sdp::{
 pub use signaling::{ServerlessQrSignaling, SignalingProvider};
 pub use state::{
     DEFAULT_MAX_MESSAGES_PER_SEC, GuestConfig, GuestCore, GuestPhase, HostConfig, HostCore,
-    JamCore, PeerConfig, expected_channel,
+    JamCore, MAX_AUDIO_OFFERS_PER_SEC, MAX_PEERS, PeerConfig, expected_channel,
 };
 pub use transport::{
-    AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand, WebRtcTransport,
+    AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, IceServerConfig, LocalCommand,
+    WebRtcTransport,
 };
 
 /// Build version of `JamConnector` (SemVer).

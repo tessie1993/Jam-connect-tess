@@ -164,7 +164,21 @@ export class AudioGraphBase {
   }
 
   async initializeAudio(): Promise<void> {
-    if (this.isAudioStarted) return;
+    if (this.isAudioStarted) {
+      const rawCtx = this.getAudioContext();
+      if (
+        rawCtx &&
+        (rawCtx.state === 'suspended' || (rawCtx.state as string) === 'interrupted') &&
+        typeof rawCtx.resume === 'function'
+      ) {
+        try {
+          await rawCtx.resume();
+        } catch (err) {
+          console.error(err);
+        }
+      }
+      return;
+    }
     try {
       await Tone.start();
       this.isAudioStarted = true;

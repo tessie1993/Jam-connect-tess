@@ -513,6 +513,7 @@ impl RelaySignalingClient {
             let mut stream = TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port))
                 .await
                 .map_err(|e| RelayError::Transport(format!("connect failed: {e}")))?;
+            let _ = stream.set_nodelay(true);
             stream
                 .write_all(&req_bytes)
                 .await

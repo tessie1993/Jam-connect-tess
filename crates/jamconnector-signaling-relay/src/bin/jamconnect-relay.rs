@@ -55,6 +55,30 @@ async fn run() -> Result<(), String> {
     if let Ok(val) = env::var("JAMCONNECT_RELAY_TRUST_FORWARDED_FOR") {
         config.trust_forwarded_for = matches!(val.as_str(), "1" | "true" | "TRUE" | "yes");
     }
+    if let Ok(val) = env::var("JAMCONNECT_RELAY_TRUSTED_PROXY_HOPS") {
+        let hops = val
+            .parse::<usize>()
+            .map_err(|e| format!("invalid JAMCONNECT_RELAY_TRUSTED_PROXY_HOPS '{val}': {e}"))?;
+        config.trusted_proxy_hops = hops.max(1);
+    }
+    if let Ok(val) = env::var("JAMCONNECT_RELAY_MAX_LONG_POLLS_PER_SESSION") {
+        config.max_long_polls_per_session = val.parse::<usize>().map_err(|e| {
+            format!("invalid JAMCONNECT_RELAY_MAX_LONG_POLLS_PER_SESSION '{val}': {e}")
+        })?;
+    }
+    if let Ok(val) = env::var("JAMCONNECT_RELAY_MAX_LONG_POLLS_PER_IP") {
+        config.max_long_polls_per_ip = val
+            .parse::<usize>()
+            .map_err(|e| format!("invalid JAMCONNECT_RELAY_MAX_LONG_POLLS_PER_IP '{val}': {e}"))?;
+    }
+    if let Ok(val) = env::var("JAMCONNECT_RELAY_ALLOWED_ORIGINS") {
+        config.allowed_origins.extend(
+            val.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -103,6 +127,33 @@ async fn run() -> Result<(), String> {
             }
             "--trust-forwarded-for" => {
                 config.trust_forwarded_for = true;
+            }
+            "--trusted-proxy-hops" => {
+                let val = next_arg(&mut args, "--trusted-proxy-hops")?;
+                let hops = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --trusted-proxy-hops '{val}': {e}"))?;
+                config.trusted_proxy_hops = hops.max(1);
+            }
+            "--max-long-polls-per-session" => {
+                let val = next_arg(&mut args, "--max-long-polls-per-session")?;
+                config.max_long_polls_per_session = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-long-polls-per-session '{val}': {e}"))?;
+            }
+            "--max-long-polls-per-ip" => {
+                let val = next_arg(&mut args, "--max-long-polls-per-ip")?;
+                config.max_long_polls_per_ip = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-long-polls-per-ip '{val}': {e}"))?;
+            }
+            "--allowed-origin" => {
+                let val = next_arg(&mut args, "--allowed-origin")?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("invalid empty --allowed-origin value".to_string());
+                }
+                config.allowed_origins.push(trimmed.to_string());
             }
             other => return Err(format!("unknown argument '{other}' (run with --help)")),
         }
@@ -173,7 +224,11 @@ OPTIONS:
   --max-payload-bytes <BYTES>      Max HTTP request body size (default: 2048)
   --rate-limit-requests <N>        Requests allowed per IP per window (default: 60)
   --rate-limit-window-secs <SECS>  Rate limit sliding window in seconds (default: 10)
-  --trust-forwarded-for            Use X-Forwarded-For IP (only behind trusted proxy)
+  --trust-forwarded-for            Use right-most X-Forwarded-For IP (only behind trusted proxy)
+  --trusted-proxy-hops <N>         Number of trusted proxy hops for X-Forwarded-For (default: 1)
+  --max-long-polls-per-session <N> Max concurrent long-poll waiters per session (default: 4)
+  --max-long-polls-per-ip <N>      Max concurrent long-poll waiters per IP (default: 16)
+  --allowed-origin <ORIGIN>        Restrict CORS to listed origin (repeatable; default: *)
   -h, --help                       Show this help message"
     );
 }

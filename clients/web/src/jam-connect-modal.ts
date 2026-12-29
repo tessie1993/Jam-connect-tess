@@ -688,7 +688,8 @@ export class JamConnectModalElement extends BaseElement {
     root.replaceChildren(style, card);
 
     root.getElementById('jc-invite-btn')?.addEventListener('click', () => {
-      void this.controller.createInvite();
+      this.showError(null);
+      void this.controller.createInvite().catch((err) => this.showError(String(err)));
     });
     root.getElementById('jc-play-btn')?.addEventListener('click', () => this.controller.play());
     root.getElementById('jc-pause-btn')?.addEventListener('click', () => this.controller.pause());
@@ -700,7 +701,9 @@ export class JamConnectModalElement extends BaseElement {
     root.getElementById('jc-copy-btn')?.addEventListener('click', () => {
       const outEl = root.getElementById('jc-payload-out') as HTMLTextAreaElement | null;
       if (outEl?.value && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(outEl.value);
+        void navigator.clipboard
+          .writeText(outEl.value)
+          .catch((err) => this.showError(`Clipboard copy failed: ${String(err)}`));
       }
     });
 
@@ -710,20 +713,27 @@ export class JamConnectModalElement extends BaseElement {
       if (!value) {
         return;
       }
+      this.showError(null);
       const role = this.controller.getState().role;
-      if (role === 'host') {
-        void this.controller.completeHandshake(value);
-      } else if (role === 'guest') {
-        void this.controller.acceptInvite(value);
-      }
-      if (inEl) {
-        inEl.value = '';
+      const task =
+        role === 'host'
+          ? this.controller.completeHandshake(value)
+          : role === 'guest'
+            ? this.controller.acceptInvite(value)
+            : null;
+      if (task) {
+        void task
+          .then(() => {
+            if (inEl) {
+              inEl.value = '';
+            }
+          })
+          .catch((err) => this.showError(String(err)));
       }
     });
 
     root.getElementById('jc-scan-btn')?.addEventListener('click', () => {
       const video = root.getElementById('jc-video') as HTMLVideoElement | null;
-      const errEl = root.getElementById('jc-error');
       if (!video) {
         return;
       }
@@ -732,32 +742,49 @@ export class JamConnectModalElement extends BaseElement {
         video.hidden = true;
         return;
       }
+      this.showError(null);
       video.hidden = false;
-      void this.scanner.start(
-        video,
-        (decoded) => {
+      void this.scanner
+        .start(
+          video,
+          (decoded) => {
+            video.hidden = true;
+            this.showError(null);
+            const role = this.controller.getState().role;
+            if (role === 'host') {
+              void this.controller
+                .completeHandshake(decoded)
+                .catch((err) => this.showError(String(err)));
+            } else if (role === 'guest') {
+              void this.controller
+                .acceptInvite(decoded)
+                .catch((err) => this.showError(String(err)));
+            }
+          },
+          (msg) => {
+            video.hidden = true;
+            this.showError(msg);
+          },
+        )
+        .catch((err) => {
           video.hidden = true;
-          const role = this.controller.getState().role;
-          if (role === 'host') {
-            void this.controller.completeHandshake(decoded);
-          } else if (role === 'guest') {
-            void this.controller.acceptInvite(decoded);
-          }
-        },
-        (msg) => {
-          video.hidden = true;
-          if (errEl) {
-            errEl.textContent = msg;
-            errEl.hidden = false;
-          }
-        },
-      );
+          this.showError(`QR camera scan failed: ${String(err)}`);
+        });
     });
 
     root.getElementById('jc-latency-slider')?.addEventListener('input', (ev) => {
       const target = ev.target as HTMLInputElement;
       this.controller.setAudioLatencyCompMs(Number(target.value));
     });
+  }
+
+  private showError(message: string | null): void {
+    const errEl = this.shadowRoot?.getElementById('jc-error');
+    if (!errEl) {
+      return;
+    }
+    errEl.hidden = !message;
+    errEl.textContent = message ?? '';
   }
 
   private syncView(state: ModalViewState): void {
@@ -814,13 +841,7 @@ export class JamConnectModalElement extends BaseElement {
       qrPanel.hidden = !activePayload;
       if (activePayload) {
         payloadOut.value = activePayload.payload;
-        if (activePayload.qrSvg.trimStart().startsWith('<svg')) {
-          const parsed = new DOMParser().parseFromString(activePayload.qrSvg, 'image/svg+xml');
-          const svgNode = parsed.documentElement;
-          if (svgNode && svgNode.tagName.toLowerCase() === 'svg') {
-            qrBox.replaceChildren(document.importNode(svgNode, true));
-          }
-        }
+        mountSafeQrSvg(qrBox, activePayload.qrSvg);
       } else {
         qrBox.replaceChildren();
         payloadOut.value = '';
@@ -851,6 +872,164 @@ export class JamConnectModalElement extends BaseElement {
       );
     }
   }
+}
+
+const ALLOWED_QR_SVG_TAGS = new Set(['svg', 'path', 'rect', 'g', 'title', 'desc']);
+const ALLOWED_QR_SVG_ATTRS = new Map<string, string>([
+  ['viewbox', 'viewBox'],
+  ['width', 'width'],
+  ['height', 'height'],
+  ['xmlns', 'xmlns'],
+  ['fill', 'fill'],
+  ['stroke', 'stroke'],
+  ['stroke-width', 'stroke-width'],
+  ['d', 'd'],
+  ['x', 'x'],
+  ['y', 'y'],
+  ['rx', 'rx'],
+  ['ry', 'ry'],
+  ['transform', 'transform'],
+  ['shape-rendering', 'shape-rendering'],
+  ['aria-label', 'aria-label'],
+  ['role', 'role'],
+]);
+const STRIP_CTRL_WS_RE = /[\u0000-\u0020\u007f]+/g;
+const UNSAFE_SVG_VALUE_RE = /(?:javascript|vbscript|data):/i;
+const SVG_URL_FUNC_RE = /url\(/i;
+const XML_PROLOG_RE = /^(?:<\?xml[\s\S]*?\?>\s*)*/i;
+const MAX_SVG_DEPTH = 32;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+interface SvgAttrLike {
+  name: string;
+  value: string;
+}
+
+interface SvgNodeLike {
+  nodeType: number;
+  tagName?: string;
+  localName?: string;
+  textContent?: string | null;
+  attributes?: ArrayLike<SvgAttrLike>;
+  childNodes?: ArrayLike<SvgNodeLike>;
+}
+
+interface SvgTargetDocLike {
+  createElementNS?(namespaceURI: string, qualifiedName: string): Element;
+  createElement?(tagName: string): Element;
+  createTextNode(data: string): Text;
+}
+
+function makeSvgElement(targetDoc: SvgTargetDocLike, tag: string): Element {
+  if (typeof targetDoc.createElementNS === 'function') {
+    return targetDoc.createElementNS(SVG_NS, tag);
+  }
+  return targetDoc.createElement!(tag);
+}
+
+/**
+ * Rebuild a QR SVG element tree using a strict tag/attribute allowlist.
+ * Strips `<script>`, `<foreignObject>`, event handlers (`on*`), `href`/`xlink:href`,
+ * `style`, `url(...)` in `fill`/`stroke`, and unsafe URI schemes (`javascript:`,
+ * `vbscript:`, `data:`), with a bounded recursion depth (`MAX_SVG_DEPTH`).
+ */
+export function sanitizeQrSvgNode(
+  sourceNode: SvgNodeLike | null | undefined,
+  targetDoc: SvgTargetDocLike,
+): Element | null {
+  if (!sourceNode || sourceNode.nodeType !== 1) {
+    return null;
+  }
+  const rootTag = (sourceNode.localName || sourceNode.tagName || '').toLowerCase();
+  if (rootTag !== 'svg') {
+    return null;
+  }
+
+  const cloneAllowed = (node: SvgNodeLike, depth: number): Element | null => {
+    if (depth > MAX_SVG_DEPTH || node.nodeType !== 1) {
+      return null;
+    }
+    const tag = (node.localName || node.tagName || '').toLowerCase();
+    if (!ALLOWED_QR_SVG_TAGS.has(tag)) {
+      return null;
+    }
+    const el = makeSvgElement(targetDoc, tag);
+    const attrs = node.attributes;
+    if (attrs) {
+      for (let i = 0; i < attrs.length; i += 1) {
+        const attr = attrs[i];
+        const lowerName = attr.name.toLowerCase();
+        const canonicalName = ALLOWED_QR_SVG_ATTRS.get(lowerName);
+        if (!canonicalName) {
+          continue;
+        }
+        const value = String(attr.value ?? '');
+        if (lowerName === 'xmlns' && value.trim() !== SVG_NS) {
+          continue;
+        }
+        const normalizedValue = value.replace(STRIP_CTRL_WS_RE, '');
+        if (UNSAFE_SVG_VALUE_RE.test(normalizedValue)) {
+          continue;
+        }
+        if (
+          (lowerName === 'fill' || lowerName === 'stroke') &&
+          SVG_URL_FUNC_RE.test(normalizedValue)
+        ) {
+          continue;
+        }
+        el.setAttribute(canonicalName, value);
+      }
+    }
+    const children = node.childNodes;
+    if (children) {
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child.nodeType === 1) {
+          const safeChild = cloneAllowed(child, depth + 1);
+          if (safeChild) {
+            el.appendChild(safeChild);
+          }
+        } else if (child.nodeType === 3 && (tag === 'title' || tag === 'desc')) {
+          el.appendChild(targetDoc.createTextNode(child.textContent ?? ''));
+        }
+      }
+    }
+    return el;
+  };
+
+  return cloneAllowed(sourceNode, 0);
+}
+
+/**
+ * Safely parse and mount a QR SVG markup string into `container` using
+ * `sanitizeQrSvgNode`. Clears `container` if markup is empty, invalid, or unsafe.
+ */
+export function mountSafeQrSvg(
+  container: { replaceChildren(...nodes: Array<Node | string>): void },
+  svgMarkup: string,
+  targetDoc: Document = document,
+): boolean {
+  container.replaceChildren();
+  if (!svgMarkup) {
+    return false;
+  }
+  const stripped = svgMarkup.trimStart().replace(XML_PROLOG_RE, '').trimStart();
+  if (!stripped || !/^<svg(?=[\s/>])/i.test(stripped)) {
+    return false;
+  }
+  if (typeof DOMParser === 'undefined') {
+    return false;
+  }
+  const parsed = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml');
+  if (typeof parsed.querySelector === 'function' && parsed.querySelector('parsererror')) {
+    return false;
+  }
+  const safeSvg = sanitizeQrSvgNode(parsed.documentElement as unknown as SvgNodeLike, targetDoc);
+  if (!safeSvg) {
+    return false;
+  }
+  container.replaceChildren(safeSvg);
+  return true;
 }
 
 export function registerJamConnectModal(tagName = 'jam-connect-modal'): void {

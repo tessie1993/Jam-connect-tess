@@ -22,6 +22,11 @@ pub const MAX_COMPACT_CANDIDATES: usize = 4;
 
 /// Maximum permitted inflated CBOR size (bytes) to protect against Deflate zip-bombs.
 const MAX_INFLATED_CBOR_BYTES: usize = 4_096;
+/// Maximum permitted Base45-encoded body length (chars) before decoding.
+/// Derived from 1 compression flag byte plus `MAX_INFLATED_CBOR_BYTES` (RFC 9285 Base45
+/// encodes 2 bytes as 3 chars, and a trailing single byte as 2 chars).
+const MAX_FRAMED_BYTES: usize = 1 + MAX_INFLATED_CBOR_BYTES;
+const MAX_ENCODED_BASE45_CHARS: usize = (MAX_FRAMED_BYTES / 2) * 3 + (MAX_FRAMED_BYTES % 2) * 2;
 /// RFC 8445 upper bound on ICE `ufrag` / `pwd` length.
 const MAX_ICE_CRED_LEN: usize = 256;
 
@@ -433,6 +438,12 @@ pub fn decode_compact_sdp(encoded: &str) -> Result<(CompactSdpKind, CompactSdp),
         return Err(SdpCodecError::InvalidPrefix);
     };
 
+    if body.len() > MAX_ENCODED_BASE45_CHARS {
+        return Err(SdpCodecError::PayloadTooLarge {
+            max_bytes: MAX_INFLATED_CBOR_BYTES,
+        });
+    }
+
     let framed = base45::decode(body).map_err(|e| SdpCodecError::Base45Decode(e.to_string()))?;
     let (&flag, payload) = framed.split_first().ok_or(SdpCodecError::EmptyPayload)?;
 
@@ -671,8 +682,44 @@ fn filter_and_prioritize_candidates(candidates: Vec<CompactCandidate>) -> Vec<Co
     }
 
     deduped.sort_by_key(|c| (candidate_rank_tier(c), Reverse(c.priority)));
-    deduped.truncate(MAX_COMPACT_CANDIDATES);
-    deduped
+    if deduped.len() <= MAX_COMPACT_CANDIDATES {
+        return deduped;
+    }
+
+    // Reserve up to one slot each for the highest-ranked non-loopback host, srflx,
+    // and relay candidate so >=4 local host interfaces never starve NAT-traversal candidates.
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(MAX_COMPACT_CANDIDATES);
+    if let Some(idx) = deduped
+        .iter()
+        .position(|c| c.cand_type == CAND_TYPE_HOST && candidate_rank_tier(c) < 7)
+    {
+        selected_indices.push(idx);
+    }
+    for cand_type in [CAND_TYPE_SRFLX, CAND_TYPE_RELAY] {
+        if selected_indices.len() >= MAX_COMPACT_CANDIDATES {
+            break;
+        }
+        if let Some(idx) = deduped.iter().position(|c| c.cand_type == cand_type) {
+            selected_indices.push(idx);
+        }
+    }
+
+    // Fill remaining slots in overall rank order.
+    for idx in 0..deduped.len() {
+        if selected_indices.len() >= MAX_COMPACT_CANDIDATES {
+            break;
+        }
+        if !selected_indices.contains(&idx) {
+            selected_indices.push(idx);
+        }
+    }
+
+    // Preserve deterministic (rank_tier, Reverse(priority)) ordering.
+    selected_indices.sort_unstable();
+    selected_indices
+        .into_iter()
+        .map(|idx| deduped[idx].clone())
+        .collect()
 }
 
 fn candidate_rank_tier(c: &CompactCandidate) -> u8 {
@@ -690,7 +737,8 @@ fn candidate_rank_tier(c: &CompactCandidate) -> u8 {
         (CompactAddress::MdnsUuid(_), CAND_TYPE_HOST) => 2,
         (CompactAddress::V4(_), CAND_TYPE_SRFLX) => 3,
         (CompactAddress::V6(octets), CAND_TYPE_HOST) => {
-            if Ipv6Addr::from(*octets).is_loopback() {
+            let ip = Ipv6Addr::from(*octets);
+            if ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) {
                 7
             } else {
                 4
