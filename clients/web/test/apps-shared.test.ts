@@ -12,6 +12,7 @@ import { formatLatencyCompMs } from '../apps/shared/jam-tab.ts';
 import {
   JamConnectApp,
   KEYBOARD_PIANO_SEMITONE_BY_CODE,
+  KeyboardPianoController,
   isEditableEventTarget,
   isPatternTargetCompatible,
   resolveKeyboardEventCode,
@@ -913,5 +914,71 @@ test('JamConnectApp wires window keydown/keyup/blur as a piano keyboard with oct
     else (globalThis as { Tone?: unknown }).Tone = prevTone;
   }
 });
+
+test('KeyboardPianoController works standalone for JamSessionBridge apps with octave clamping and blur cleanup', () => {
+  const prevWin = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+
+  const dispatchWin = (type: string, event?: Record<string, unknown>) => {
+    for (const fn of listeners.get(type) ?? []) fn(event);
+  };
+
+  const downEvents: Array<{ noteName: string; midiNote: number; velocity: number }> = [];
+  const upEvents: Array<{ noteName: string; midiNote: number; activeCount: number }> = [];
+  const octaveChanges: number[] = [];
+
+  try {
+    const piano = new KeyboardPianoController({
+      defaultOctave: 2,
+      minOctave: 1,
+      maxOctave: 3,
+      onNoteDown: (noteName, midiNote, velocity) => downEvents.push({ noteName, midiNote, velocity }),
+      onNoteUp: (noteName, midiNote, activeCount) => upEvents.push({ noteName, midiNote, activeCount }),
+      onOctaveChange: (oct) => octaveChanges.push(oct),
+    });
+    piano.attach();
+
+    dispatchWin('keydown', { code: 'KeyA', key: 'a', repeat: false, target: { tagName: 'BODY' } });
+    dispatchWin('keydown', { code: 'KeyS', key: 's', repeat: false, target: { tagName: 'BODY' } });
+    assert.deepEqual(downEvents, [
+      { noteName: 'C2', midiNote: 36, velocity: 100 },
+      { noteName: 'D2', midiNote: 38, velocity: 100 },
+    ]);
+
+    // Release first key while second is still held -> activeCount === 1
+    dispatchWin('keyup', { code: 'KeyA', key: 'a' });
+    assert.deepEqual(upEvents, [{ noteName: 'C2', midiNote: 36, activeCount: 1 }]);
+
+    // Octave clamping (1..3)
+    dispatchWin('keydown', { code: 'KeyZ', key: 'z', repeat: false, target: { tagName: 'BODY' } });
+    dispatchWin('keydown', { code: 'KeyZ', key: 'z', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(piano.octave, 1);
+    assert.deepEqual(octaveChanges, [1]);
+
+    // Blur releases remaining held key
+    dispatchWin('blur');
+    assert.equal(upEvents.length, 2);
+    assert.deepEqual(upEvents[1], { noteName: 'D2', midiNote: 38, activeCount: 0 });
+    assert.equal(piano.activeNoteCount, 0);
+
+    piano.dispose();
+    dispatchWin('keydown', { code: 'KeyA', key: 'a', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(downEvents.length, 2);
+  } finally {
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
+
 
 

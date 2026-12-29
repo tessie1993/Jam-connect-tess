@@ -172,6 +172,138 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
+export interface KeyboardPianoControllerOptions {
+  defaultOctave?: number;
+  minOctave?: number;
+  maxOctave?: number;
+  onNoteDown: (noteName: string, midiNote: number, velocity: number) => void;
+  onNoteUp: (noteName: string, midiNote: number, activeNoteCount: number) => void;
+  onOctaveChange?: (octave: number) => void;
+}
+
+/**
+ * Reusable computer-keyboard piano controller (`keydown`/`keyup`/`blur`) shared
+ * across all JamConnect web apps, including standalone `JamSessionBridge` apps
+ * (`JamBASS`, `JamBREAKZ`) as well as `JamConnectApp` subclasses.
+ */
+export class KeyboardPianoController {
+  private readonly _minOctave: number;
+  private readonly _maxOctave: number;
+  private readonly _onNoteDown: KeyboardPianoControllerOptions['onNoteDown'];
+  private readonly _onNoteUp: KeyboardPianoControllerOptions['onNoteUp'];
+  private readonly _onOctaveChange?: KeyboardPianoControllerOptions['onOctaveChange'];
+
+  private _octave: number;
+  private _activeNotes = new Map<string, KeyboardPianoNote>();
+  private _attached = false;
+  private readonly _boundKeyDown = (e: KeyboardEvent): void => this.handleKeyDown(e);
+  private readonly _boundKeyUp = (e: KeyboardEvent): void => this.handleKeyUp(e);
+  private readonly _boundBlur = (): void => this.releaseAllNotes();
+
+  constructor(options: KeyboardPianoControllerOptions) {
+    this._minOctave = Math.max(0, Math.min(7, Math.floor(options.minOctave ?? 0)));
+    this._maxOctave = Math.max(this._minOctave, Math.min(7, Math.floor(options.maxOctave ?? 7)));
+    this._octave = Math.max(
+      this._minOctave,
+      Math.min(this._maxOctave, Math.floor(options.defaultOctave ?? 3)),
+    );
+    this._onNoteDown = options.onNoteDown;
+    this._onNoteUp = options.onNoteUp;
+    this._onOctaveChange = options.onOctaveChange;
+  }
+
+  get octave(): number {
+    return this._octave;
+  }
+  set octave(value: number) {
+    if (!Number.isFinite(value)) return;
+    const clamped = Math.max(this._minOctave, Math.min(this._maxOctave, Math.floor(value)));
+    if (clamped !== this._octave) {
+      this._octave = clamped;
+      this._onOctaveChange?.(clamped);
+    }
+  }
+
+  get activeNoteCount(): number {
+    return this._activeNotes.size;
+  }
+
+  attach(): void {
+    if (
+      this._attached ||
+      typeof window === 'undefined' ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return;
+    }
+    this._attached = true;
+    window.addEventListener('keydown', this._boundKeyDown);
+    window.addEventListener('keyup', this._boundKeyUp);
+    window.addEventListener('blur', this._boundBlur);
+  }
+
+  dispose(): void {
+    if (!this._attached) return;
+    this._attached = false;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('keydown', this._boundKeyDown);
+      window.removeEventListener('keyup', this._boundKeyUp);
+      window.removeEventListener('blur', this._boundBlur);
+    }
+    this.releaseAllNotes();
+  }
+
+  handleKeyDown(event: KeyboardEvent): void {
+    if (event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) {
+      return;
+    }
+    if (isEditableEventTarget(event.target)) {
+      return;
+    }
+
+    const code = resolveKeyboardEventCode(event);
+    if (!code) return;
+
+    if (code === 'KeyZ') {
+      this.octave = this._octave - 1;
+      return;
+    }
+    if (code === 'KeyX') {
+      this.octave = this._octave + 1;
+      return;
+    }
+
+    if (this._activeNotes.has(code)) return;
+
+    const resolved = resolveKeyboardPianoNote(code, this._octave);
+    if (!resolved) return;
+
+    this._activeNotes.set(code, resolved);
+    const velocity = event.shiftKey ? 120 : 100;
+    this._onNoteDown(resolved.noteName, resolved.midiNote, velocity);
+  }
+
+  handleKeyUp(event: KeyboardEvent): void {
+    const code = resolveKeyboardEventCode(event);
+    if (!code) return;
+
+    const active = this._activeNotes.get(code);
+    if (!active) return;
+
+    this._activeNotes.delete(code);
+    this._onNoteUp(active.noteName, active.midiNote, this._activeNotes.size);
+  }
+
+  releaseAllNotes(): void {
+    if (this._activeNotes.size === 0) return;
+    const held = Array.from(this._activeNotes.values());
+    this._activeNotes.clear();
+    for (const note of held) {
+      this._onNoteUp(note.noteName, note.midiNote, 0);
+    }
+  }
+}
+
 /**
  * Unified JamConnect-Rust base application class for Jam303, Jam909, and JamFM.
  *
