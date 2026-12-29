@@ -1778,11 +1778,27 @@ const audio: AudioEngine = {
 let btContextConfigured = false;
 let initAudioPromise: Promise<void> | null = null;
 
-function ensureBluetoothSafeContext(): void {
+const BLUETOOTH_SAFE_STORAGE_KEY = 'jamBASS.bluetoothSafeAudio';
+
+function isBluetoothSafeAudioOptIn(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(BLUETOOTH_SAFE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function ensureBluetoothSafeContext(forceBluetoothSafe?: boolean): void {
   if (btContextConfigured || typeof Tone === 'undefined') return;
   const ctx = Tone.getContext() as { lookAhead?: number; updateInterval?: number };
-  ctx.lookAhead = 0.16;
-  ctx.updateInterval = 0.05;
+  const useBluetoothSafe = forceBluetoothSafe ?? isBluetoothSafeAudioOptIn();
+  if (useBluetoothSafe) {
+    ctx.lookAhead = 0.16;
+    ctx.updateInterval = 0.05;
+  } else {
+    ctx.lookAhead = 0.04;
+    ctx.updateInterval = 0.02;
+  }
   btContextConfigured = true;
 }
 

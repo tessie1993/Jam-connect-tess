@@ -60,21 +60,38 @@ export class JamFMApp extends JamConnectApp {
     const deviceKnobs = document.getElementById(`${deviceName}-knobs`);
     const paramsContainer = deviceKnobs?.querySelector('.params-container');
     if (paramsContainer) {
-      paramsContainer.insertAdjacentHTML('beforeend', this.createKnobHtml(deviceName, parameterName));
+      paramsContainer.appendChild(this.createKnobElement(deviceName, parameterName));
     }
   }
 
-  createKnobHtml(deviceName: string, parameterName: string): string {
-    return `
-      <div class="device-knob flex flex-col items-center gap-gutter-xs">
-        <span class="font-label text-label-sm uppercase tracking-wider text-light-on-surface">${parameterName.toUpperCase()}</span>
-        <div class="w-14 h-14 rounded-full metal-knob-bezel p-1 flex items-center justify-center">
-          <div id="${deviceName}.${parameterName}" data-value="1" class="knob-dial w-full h-full rounded-full bg-oled-surface border border-oled-outline relative">
-            <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3 rounded-full bg-oled-gold"></span>
-          </div>
-        </div>
-        <span class="non-mixer-element font-mono text-mono-sm tabular-nums text-light-on-surface" data-parameter="${deviceName}.${parameterName}">--</span>
-      </div>`;
+  createKnobElement(deviceName: string, parameterName: string): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'device-knob flex flex-col items-center gap-gutter-xs';
+
+    const label = document.createElement('span');
+    label.className = 'font-label text-label-sm uppercase tracking-wider text-light-on-surface';
+    label.textContent = parameterName.toUpperCase();
+
+    const bezel = document.createElement('div');
+    bezel.className = 'w-14 h-14 rounded-full metal-knob-bezel p-1 flex items-center justify-center';
+
+    const dial = document.createElement('div');
+    dial.id = `${deviceName}.${parameterName}`;
+    dial.setAttribute('data-value', '1');
+    dial.className = 'knob-dial w-full h-full rounded-full bg-oled-surface border border-oled-outline relative';
+
+    const marker = document.createElement('span');
+    marker.className = 'absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3 rounded-full bg-oled-gold';
+    dial.appendChild(marker);
+    bezel.appendChild(dial);
+
+    const readout = document.createElement('span');
+    readout.className = 'non-mixer-element font-mono text-mono-sm tabular-nums text-light-on-surface';
+    readout.setAttribute('data-parameter', `${deviceName}.${parameterName}`);
+    readout.textContent = '--';
+
+    wrap.append(label, bezel, readout);
+    return wrap;
   }
 
   override createParameterSwitch(parameterId: string, def: AudioParameterDefinition): void {
@@ -87,37 +104,45 @@ export class JamFMApp extends JamConnectApp {
       : options.map(String);
 
     if (paramsContainer) {
-      paramsContainer.insertAdjacentHTML(
-        'beforeend',
-        this.createSwitchHtml(deviceName, parameterName, options, optionNames),
+      paramsContainer.appendChild(
+        this.createSwitchElement(deviceName, parameterName, options, optionNames),
       );
     }
   }
 
-  createSwitchHtml(
+  createSwitchElement(
     deviceName: string,
     parameterName: string,
     options: string[],
     optionNames: string[],
-  ): string {
+  ): HTMLElement {
     const isGrid = options.length > 3;
-    const buttonsHtml = options
-      .map((option, index) => {
-        const activeClass = index === 0 ? 'active-led ' : '';
-        const label = optionNames[index] ?? option;
-        return `<button type="button" data-parameter="${deviceName}.${parameterName}" data-value="${option}" class="${activeClass}studio-switch-btn tactile-key px-2 py-1 rounded-xs border border-metal-silver-border font-mono text-mono-sm uppercase text-light-on-surface">${label}</button>`;
-      })
-      .join('');
 
-    const containerClass = isGrid
+    const wrap = document.createElement('div');
+    wrap.className = 'device-switch flex flex-col items-center gap-gutter-xs';
+
+    const label = document.createElement('span');
+    label.className = 'font-label text-label-sm uppercase tracking-wider text-light-on-surface';
+    label.textContent = parameterName.toUpperCase();
+
+    const group = document.createElement('div');
+    group.id = `${deviceName}.${parameterName}`;
+    group.className = isGrid
       ? 'grid grid-cols-3 gap-gutter-xs'
       : 'inline-flex rounded-sm bg-metal-silver-dark border border-metal-silver-border p-gutter-xs gap-gutter-xs';
 
-    return `
-      <div class="device-switch flex flex-col items-center gap-gutter-xs">
-        <span class="font-label text-label-sm uppercase tracking-wider text-light-on-surface">${parameterName.toUpperCase()}</span>
-        <div id="${deviceName}.${parameterName}" class="${containerClass}">${buttonsHtml}</div>
-      </div>`;
+    options.forEach((option, index) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-parameter', `${deviceName}.${parameterName}`);
+      btn.setAttribute('data-value', option);
+      btn.className = `${index === 0 ? 'active-led ' : ''}studio-switch-btn tactile-key px-2 py-1 rounded-xs border border-metal-silver-border font-mono text-mono-sm uppercase text-light-on-surface`;
+      btn.textContent = optionNames[index] ?? option;
+      group.appendChild(btn);
+    });
+
+    wrap.append(label, group);
+    return wrap;
   }
 
   override onParameterChange(

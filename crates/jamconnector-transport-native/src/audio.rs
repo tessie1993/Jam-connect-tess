@@ -4,7 +4,7 @@
 //! sender and the designated Mixer without inflating the initial DataChannel
 //! QR invite/answer payload (`JC1:` / `JA1:`).
 
-use crate::transport::{NativeTransportConfig, NativeTransportError};
+use crate::transport::{NativeTransportConfig, NativeTransportError, to_webrtc_ice_servers};
 use bytes::Bytes;
 use jamconnector_core::{PeerId, prefer_musical_opus_sdp};
 use std::collections::HashMap;
@@ -16,23 +16,70 @@ use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::{MIME_TYPE_OPUS, MediaEngine};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
-use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::rtp_transceiver::RTCRtpTransceiver;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
 use webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver;
+use webrtc::rtp_transceiver::{RTCPFeedback, RTCRtpTransceiver};
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_remote::TrackRemote;
 
 const MUSICAL_OPUS_FMTP: &str =
-    "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000";
+    "minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=128000";
+const OPUS_PAYLOAD_TYPE: u8 = 111;
 const AUDIO_TRACK_ID: &str = "jam-audio";
 const AUDIO_STREAM_ID: &str = "jamconnect-audio";
+const MAX_PENDING_ICE_CANDIDATES: usize = 64;
+const MAX_EARLY_ICE_PEERS: usize = 64;
+
+fn musical_opus_rtcp_feedback() -> Vec<RTCPFeedback> {
+    vec![
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "transport-cc".to_owned(),
+            parameter: String::new(),
+        },
+    ]
+}
+
+fn build_audio_media_engine() -> Result<MediaEngine, NativeTransportError> {
+    let mut media_engine = MediaEngine::default();
+    // Register Opus exclusively with musical low-latency fmtp + NACK/transport-cc feedback
+    // to avoid webrtc-rs 0.17 codec-lock mismatches (#737) from unrelated default codecs.
+    media_engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48_000,
+                channels: 2,
+                sdp_fmtp_line: MUSICAL_OPUS_FMTP.to_owned(),
+                rtcp_feedback: musical_opus_rtcp_feedback(),
+            },
+            payload_type: OPUS_PAYLOAD_TYPE,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+    Ok(media_engine)
+}
+
+fn push_bounded_ice(buf: &mut Vec<RTCIceCandidateInit>, init: RTCIceCandidateInit) -> bool {
+    if buf.len() >= MAX_PENDING_ICE_CANDIDATES {
+        false
+    } else {
+        buf.push(init);
+        true
+    }
+}
 
 /// Incoming Opus RTP payload delivered by a remote `jam-audio` track on the Mixer peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,11 +177,11 @@ impl NativeAudioManager {
     async fn build_audio_peer_connection(
         &self,
     ) -> Result<Arc<RTCPeerConnection>, NativeTransportError> {
-        let mut media_engine = MediaEngine::default();
-        media_engine.register_default_codecs()?;
+        let media_engine = build_audio_media_engine()?;
 
+        let ice_servers = to_webrtc_ice_servers(&self.config.ice_servers);
         let mut setting_engine = SettingEngine::default();
-        if self.config.ice_servers.is_empty() {
+        if ice_servers.is_empty() {
             setting_engine.set_include_loopback_candidate(true);
         }
 
@@ -143,14 +190,6 @@ impl NativeAudioManager {
             .with_setting_engine(setting_engine)
             .build();
 
-        let ice_servers = if self.config.ice_servers.is_empty() {
-            Vec::new()
-        } else {
-            vec![RTCIceServer {
-                urls: self.config.ice_servers.clone(),
-                ..Default::default()
-            }]
-        };
         let rtc_config = RTCConfiguration {
             ice_servers,
             ..Default::default()
@@ -244,7 +283,7 @@ impl NativeAudioManager {
                 clock_rate: 48_000,
                 channels: 2,
                 sdp_fmtp_line: MUSICAL_OPUS_FMTP.to_owned(),
-                rtcp_feedback: Vec::new(),
+                rtcp_feedback: musical_opus_rtcp_feedback(),
             },
             AUDIO_TRACK_ID.to_owned(),
             AUDIO_STREAM_ID.to_owned(),
@@ -281,9 +320,10 @@ impl NativeAudioManager {
 
         let offer_result = async {
             let raw_offer = pc.create_offer(None).await?;
-            let wire_sdp = prefer_musical_opus_sdp(&raw_offer.sdp);
-            pc.set_local_description(raw_offer).await?;
-            Ok::<String, NativeTransportError>(wire_sdp)
+            let tuned_sdp = prefer_musical_opus_sdp(&raw_offer.sdp);
+            let tuned_offer = RTCSessionDescription::offer(tuned_sdp.clone())?;
+            pc.set_local_description(tuned_offer).await?;
+            Ok::<String, NativeTransportError>(tuned_sdp)
         }
         .await;
 
@@ -368,8 +408,15 @@ impl NativeAudioManager {
         ));
 
         let answer_result = async {
-            let remote_desc = RTCSessionDescription::offer(remote_sdp.to_owned())?;
+            let tuned_remote = prefer_musical_opus_sdp(remote_sdp);
+            let remote_desc = RTCSessionDescription::offer(tuned_remote)?;
             pc.set_remote_description(remote_desc).await?;
+
+            if !self.is_generation_active(remote_peer_id, generation) {
+                return Err(NativeTransportError::WebRtc(
+                    "superseded audio offer".to_owned(),
+                ));
+            }
 
             let buffered_ice = {
                 let mut early = self
@@ -386,6 +433,7 @@ impl NativeAudioManager {
                     entry.remote_desc_set = true;
                     let mut all = std::mem::take(&mut entry.pending_ice);
                     all.append(&mut early);
+                    all.truncate(MAX_PENDING_ICE_CANDIDATES);
                     all
                 } else {
                     Vec::new()
@@ -393,13 +441,33 @@ impl NativeAudioManager {
             };
 
             for ice in buffered_ice {
-                let _ = pc.add_ice_candidate(ice).await;
+                if !self.is_generation_active(remote_peer_id, generation) {
+                    return Err(NativeTransportError::WebRtc(
+                        "superseded audio offer".to_owned(),
+                    ));
+                }
+                if let Err(err) = pc.add_ice_candidate(ice).await {
+                    eprintln!(
+                        "[jamconnect-native] buffered audio ICE error for peer {remote_peer_id}: {err}"
+                    );
+                }
             }
 
             let raw_answer = pc.create_answer(None).await?;
-            let wire_sdp = prefer_musical_opus_sdp(&raw_answer.sdp);
-            pc.set_local_description(raw_answer).await?;
-            Ok::<String, NativeTransportError>(wire_sdp)
+            if !self.is_generation_active(remote_peer_id, generation) {
+                return Err(NativeTransportError::WebRtc(
+                    "superseded audio offer".to_owned(),
+                ));
+            }
+            let tuned_sdp = prefer_musical_opus_sdp(&raw_answer.sdp);
+            let tuned_answer = RTCSessionDescription::answer(tuned_sdp.clone())?;
+            pc.set_local_description(tuned_answer).await?;
+            if !self.is_generation_active(remote_peer_id, generation) {
+                return Err(NativeTransportError::WebRtc(
+                    "superseded audio offer".to_owned(),
+                ));
+            }
+            Ok::<String, NativeTransportError>(tuned_sdp)
         }
         .await;
 
@@ -428,7 +496,8 @@ impl NativeAudioManager {
             (Arc::clone(&entry.pc), entry.generation)
         };
 
-        let remote_desc = RTCSessionDescription::answer(remote_sdp.to_owned())?;
+        let tuned_remote = prefer_musical_opus_sdp(remote_sdp);
+        let remote_desc = RTCSessionDescription::answer(tuned_remote)?;
         pc.set_remote_description(remote_desc).await?;
 
         let buffered_ice = {
@@ -446,6 +515,7 @@ impl NativeAudioManager {
                 entry.remote_desc_set = true;
                 let mut all = std::mem::take(&mut entry.pending_ice);
                 all.append(&mut early);
+                all.truncate(MAX_PENDING_ICE_CANDIDATES);
                 all
             } else {
                 Vec::new()
@@ -453,7 +523,14 @@ impl NativeAudioManager {
         };
 
         for ice in buffered_ice {
-            let _ = pc.add_ice_candidate(ice).await;
+            if !self.is_generation_active(remote_peer_id, generation) {
+                return Err(NativeTransportError::UnknownPeer(remote_peer_id));
+            }
+            if let Err(err) = pc.add_ice_candidate(ice).await {
+                eprintln!(
+                    "[jamconnect-native] buffered audio ICE error for peer {remote_peer_id}: {err}"
+                );
+            }
         }
         Ok(())
     }
@@ -479,7 +556,11 @@ impl NativeAudioManager {
                 if entry.remote_desc_set {
                     Some(Arc::clone(&entry.pc))
                 } else {
-                    entry.pending_ice.push(init);
+                    if !push_bounded_ice(&mut entry.pending_ice, init) {
+                        eprintln!(
+                            "[jamconnect-native] dropping pending audio ICE for peer {remote_peer_id}: cap reached ({MAX_PENDING_ICE_CANDIDATES})"
+                        );
+                    }
                     return Ok(());
                 }
             } else {
@@ -490,12 +571,19 @@ impl NativeAudioManager {
         if let Some(pc) = ready_pc {
             pc.add_ice_candidate(init).await?;
         } else {
-            self.early_ice
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(remote_peer_id)
-                .or_default()
-                .push(init);
+            let mut early = self.early_ice.lock().unwrap_or_else(|e| e.into_inner());
+            if !early.contains_key(&remote_peer_id) && early.len() >= MAX_EARLY_ICE_PEERS {
+                eprintln!(
+                    "[jamconnect-native] dropping early audio ICE for peer {remote_peer_id}: peer cap reached ({MAX_EARLY_ICE_PEERS})"
+                );
+                return Ok(());
+            }
+            let buf = early.entry(remote_peer_id).or_default();
+            if !push_bounded_ice(buf, init) {
+                eprintln!(
+                    "[jamconnect-native] dropping early audio ICE for peer {remote_peer_id}: cap reached ({MAX_PENDING_ICE_CANDIDATES})"
+                );
+            }
         }
         Ok(())
     }
@@ -536,5 +624,134 @@ impl NativeAudioManager {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn musical_opus_fmtp_and_rtcp_feedback_include_usedtx_nack_and_transport_cc() {
+        assert!(MUSICAL_OPUS_FMTP.contains("usedtx=0"));
+        assert!(MUSICAL_OPUS_FMTP.contains("stereo=1"));
+        assert!(MUSICAL_OPUS_FMTP.contains("sprop-stereo=1"));
+        assert!(MUSICAL_OPUS_FMTP.contains("useinbandfec=1"));
+        assert!(MUSICAL_OPUS_FMTP.contains("minptime=10"));
+        assert!(MUSICAL_OPUS_FMTP.contains("maxaveragebitrate=128000"));
+
+        let fb = musical_opus_rtcp_feedback();
+        assert!(fb.iter().any(|f| f.typ == "nack"));
+        assert!(fb.iter().any(|f| f.typ == "transport-cc"));
+    }
+
+    #[tokio::test]
+    async fn start_offer_applies_musical_opus_sdp_to_local_description() {
+        let mgr = NativeAudioManager::new(
+            NativeTransportConfig {
+                ice_servers: Vec::new(),
+                ice_gather_timeout_ms: 500,
+            },
+            Handle::current(),
+            |_| {},
+        );
+
+        let (sdp, _track) = mgr.start_offer(1).await.expect("start audio offer");
+        assert!(
+            sdp.contains("usedtx=0"),
+            "offer SDP missing usedtx=0: {sdp}"
+        );
+        assert!(
+            sdp.contains("stereo=1"),
+            "offer SDP missing stereo=1: {sdp}"
+        );
+        assert!(
+            sdp.contains("a=rtcp-fb:") && sdp.contains("nack"),
+            "offer SDP missing nack feedback: {sdp}"
+        );
+        assert!(
+            sdp.contains("transport-cc"),
+            "offer SDP missing transport-cc feedback: {sdp}"
+        );
+
+        let pc = {
+            let peers = mgr.peers.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&peers.get(&1).expect("audio peer entry").pc)
+        };
+        let local_desc = pc
+            .local_description()
+            .await
+            .expect("local description must be set");
+        assert!(
+            local_desc.sdp.contains("usedtx=0"),
+            "localDescription SDP must already be tuned before signaling: {}",
+            local_desc.sdp
+        );
+        let normalize = |raw: &str| -> Vec<String> {
+            raw.lines().map(|line| line.trim_end().to_owned()).collect()
+        };
+        assert_eq!(normalize(&local_desc.sdp), normalize(&sdp));
+        mgr.close_all();
+    }
+
+    #[tokio::test]
+    async fn early_audio_ice_is_capped_per_peer_and_cleared_on_close() {
+        let mgr = NativeAudioManager::new(
+            NativeTransportConfig {
+                ice_servers: Vec::new(),
+                ice_gather_timeout_ms: 500,
+            },
+            Handle::current(),
+            |_| {},
+        );
+
+        for i in 0..(MAX_PENDING_ICE_CANDIDATES + 20) {
+            mgr.add_ice_candidate(
+                7,
+                format!(
+                    "candidate:{i} 1 udp 2122260223 127.0.0.1 {} typ host",
+                    5000 + i
+                ),
+                Some("0".to_owned()),
+                Some(0),
+            )
+            .await
+            .expect("buffer early ice");
+        }
+        assert_eq!(
+            mgr.early_ice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&7)
+                .map(Vec::len),
+            Some(MAX_PENDING_ICE_CANDIDATES)
+        );
+
+        for peer_id in 100..(100 + MAX_EARLY_ICE_PEERS + 10) {
+            mgr.add_ice_candidate(
+                peer_id as PeerId,
+                "candidate:1 1 udp 2122260223 127.0.0.1 6000 typ host".to_owned(),
+                Some("0".to_owned()),
+                Some(0),
+            )
+            .await
+            .expect("buffer early ice peer cap");
+        }
+        assert_eq!(
+            mgr.early_ice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            MAX_EARLY_ICE_PEERS
+        );
+
+        mgr.close_peer(7);
+        assert!(
+            !mgr.early_ice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&7)
+        );
+        mgr.close_all();
     }
 }

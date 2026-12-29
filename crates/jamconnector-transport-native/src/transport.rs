@@ -8,7 +8,10 @@
 //! serverless QR Offers and Answers (`JC1:`/`JA1:`) contain gathered candidates without stalling.
 
 use bytes::Bytes;
-use jamconnector_core::{ChannelKind, HOST_PEER_ID, PeerId, WebRtcTransport};
+use jamconnector_core::{
+    ChannelKind, HOST_PEER_ID, IceServerConfig, MAX_REALTIME_DATAGRAM_BYTES,
+    MAX_RELIABLE_MESSAGE_BYTES, PeerId, WebRtcTransport,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -98,9 +101,10 @@ impl MonotonicClock {
 /// Configuration for [`NativeWebRtcTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTransportConfig {
-    /// STUN/TURN server URLs passed to `RTCPeerConnection` (e.g., `"stun:stun.l.google.com:19302"`).
-    /// Leave empty (`vec![]`) for offline LAN / loopback tests without external STUN queries.
-    pub ice_servers: Vec<String>,
+    /// STUN/TURN server entries passed to `RTCPeerConnection` (supporting optional TURN
+    /// `username` and `credential`). Leave empty (`vec![]`) for offline LAN / loopback tests
+    /// without external STUN queries.
+    pub ice_servers: Vec<IceServerConfig>,
     /// Maximum time (milliseconds) to wait for ICE candidate gathering before returning SDP.
     pub ice_gather_timeout_ms: u32,
 }
@@ -108,10 +112,35 @@ pub struct NativeTransportConfig {
 impl Default for NativeTransportConfig {
     fn default() -> Self {
         Self {
-            ice_servers: vec!["stun:stun.l.google.com:19302".to_string()],
+            ice_servers: vec![IceServerConfig::stun("stun:stun.l.google.com:19302")],
             ice_gather_timeout_ms: DEFAULT_ICE_GATHER_TIMEOUT_MS,
         }
     }
+}
+
+/// Convert canonical [`IceServerConfig`] entries into `webrtc-rs` [`RTCIceServer`] records,
+/// preserving TURN `username` and `credential` fields while trimming and filtering blank URLs.
+pub(crate) fn to_webrtc_ice_servers(servers: &[IceServerConfig]) -> Vec<RTCIceServer> {
+    servers
+        .iter()
+        .filter_map(|server| {
+            let urls: Vec<String> = server
+                .urls
+                .iter()
+                .map(|url| url.trim())
+                .filter(|url| !url.is_empty())
+                .map(str::to_string)
+                .collect();
+            if urls.is_empty() {
+                return None;
+            }
+            Some(RTCIceServer {
+                urls,
+                username: server.username.clone().unwrap_or_default(),
+                credential: server.credential.clone().unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 /// Asynchronous native WebRTC events forwarded to the JamConnect driver loop.
@@ -143,6 +172,12 @@ pub enum NativeTransportError {
         peer_id: PeerId,
         channel: ChannelKind,
     },
+    MessageTooLarge {
+        peer_id: PeerId,
+        channel: ChannelKind,
+        len: usize,
+        max: usize,
+    },
     MissingLocalDescription,
     InvalidSdp(String),
     RuntimeUnavailable,
@@ -160,6 +195,17 @@ impl fmt::Display for NativeTransportError {
                 write!(
                     f,
                     "DataChannel {channel:?} send queue for peer {peer_id} is full"
+                )
+            }
+            Self::MessageTooLarge {
+                peer_id,
+                channel,
+                len,
+                max,
+            } => {
+                write!(
+                    f,
+                    "DataChannel {channel:?} message for peer {peer_id} too large ({len} bytes, max {max})"
                 )
             }
             Self::MissingLocalDescription => {
@@ -273,6 +319,18 @@ impl ChannelWriter {
         channel: ChannelKind,
         bytes: &[u8],
     ) -> Result<(), NativeTransportError> {
+        let max = match channel {
+            ChannelKind::Realtime => MAX_REALTIME_DATAGRAM_BYTES,
+            ChannelKind::Reliable => MAX_RELIABLE_MESSAGE_BYTES,
+        };
+        if bytes.len() > max {
+            return Err(NativeTransportError::MessageTooLarge {
+                peer_id,
+                channel,
+                len: bytes.len(),
+                max,
+            });
+        }
         if self.dc.ready_state() != RTCDataChannelState::Open {
             return Err(NativeTransportError::ChannelNotOpen { peer_id, channel });
         }
@@ -424,8 +482,9 @@ impl NativeWebRtcTransport {
 
     async fn build_peer_connection(&self) -> Result<Arc<RTCPeerConnection>, NativeTransportError> {
         let media_engine = MediaEngine::default();
+        let ice_servers = to_webrtc_ice_servers(&self.config.ice_servers);
         let mut setting_engine = SettingEngine::default();
-        if self.config.ice_servers.is_empty() {
+        if ice_servers.is_empty() {
             // Allow loopback ICE candidates when STUN is omitted (offline CI / loopback sessions).
             setting_engine.set_include_loopback_candidate(true);
         }
@@ -435,14 +494,6 @@ impl NativeWebRtcTransport {
             .with_setting_engine(setting_engine)
             .build();
 
-        let ice_servers = if self.config.ice_servers.is_empty() {
-            Vec::new()
-        } else {
-            vec![RTCIceServer {
-                urls: self.config.ice_servers.clone(),
-                ..Default::default()
-            }]
-        };
         let rtc_config = RTCConfiguration {
             ice_servers,
             ..Default::default()
@@ -1005,5 +1056,91 @@ mod tests {
 
         host.close_all();
         guest.close_all();
+    }
+
+    #[test]
+    fn to_webrtc_ice_servers_preserves_turn_credentials_and_skips_empty_urls() {
+        let servers = vec![
+            IceServerConfig::stun("stun:stun.l.google.com:19302"),
+            IceServerConfig::turn("turn:turn.example.com:3478", "alice", "secret-pass"),
+            IceServerConfig {
+                urls: Vec::new(),
+                username: Some("ignored".to_string()),
+                credential: Some("ignored".to_string()),
+            },
+            IceServerConfig {
+                urls: vec!["".to_string(), "   \t  ".to_string()],
+                username: Some("ignored".to_string()),
+                credential: Some("ignored".to_string()),
+            },
+            IceServerConfig {
+                urls: vec![
+                    "".to_string(),
+                    "   ".to_string(),
+                    "  stun:stun.example:3478  ".to_string(),
+                ],
+                username: None,
+                credential: None,
+            },
+        ];
+
+        let mapped = to_webrtc_ice_servers(&servers);
+        assert_eq!(mapped.len(), 3);
+        assert_eq!(mapped[0].urls, vec!["stun:stun.l.google.com:19302"]);
+        assert_eq!(mapped[0].username, "");
+        assert_eq!(mapped[0].credential, "");
+        assert_eq!(mapped[1].urls, vec!["turn:turn.example.com:3478"]);
+        assert_eq!(mapped[1].username, "alice");
+        assert_eq!(mapped[1].credential, "secret-pass");
+        assert_eq!(mapped[2].urls, vec!["stun:stun.example:3478"]);
+
+        let all_blank = vec![IceServerConfig {
+            urls: vec!["".to_string(), "   ".to_string()],
+            username: None,
+            credential: None,
+        }];
+        assert!(to_webrtc_ice_servers(&all_blank).is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_writer_rejects_oversized_realtime_and_reliable_messages() {
+        let cfg = NativeTransportConfig {
+            ice_servers: Vec::new(),
+            ice_gather_timeout_ms: DEFAULT_ICE_GATHER_TIMEOUT_MS,
+        };
+        let transport = NativeWebRtcTransport::new(cfg, |_| {}).expect("transport");
+        let pc = transport
+            .build_peer_connection()
+            .await
+            .expect("peer connection");
+        let dc = pc
+            .create_data_channel(REALTIME_CHANNEL_LABEL, None)
+            .await
+            .expect("data channel");
+        let writer = ChannelWriter::spawn(dc, &transport.handle);
+
+        let rt_oversized = vec![0u8; MAX_REALTIME_DATAGRAM_BYTES + 1];
+        assert_eq!(
+            writer.enqueue(1, ChannelKind::Realtime, &rt_oversized),
+            Err(NativeTransportError::MessageTooLarge {
+                peer_id: 1,
+                channel: ChannelKind::Realtime,
+                len: MAX_REALTIME_DATAGRAM_BYTES + 1,
+                max: MAX_REALTIME_DATAGRAM_BYTES,
+            })
+        );
+
+        let rel_oversized = vec![0u8; MAX_RELIABLE_MESSAGE_BYTES + 1];
+        assert_eq!(
+            writer.enqueue(1, ChannelKind::Reliable, &rel_oversized),
+            Err(NativeTransportError::MessageTooLarge {
+                peer_id: 1,
+                channel: ChannelKind::Reliable,
+                len: MAX_RELIABLE_MESSAGE_BYTES + 1,
+                max: MAX_RELIABLE_MESSAGE_BYTES,
+            })
+        );
+
+        let _ = pc.close().await;
     }
 }

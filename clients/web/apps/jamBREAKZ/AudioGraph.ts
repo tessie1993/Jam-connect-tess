@@ -505,8 +505,8 @@ export class AudioGraph {
       this.contextConfigured = true;
       Tone.setContext(
         new Tone.Context({
-          latencyHint: 'playback',
-          lookAhead: 0.12,
+          latencyHint: 'interactive',
+          lookAhead: 0.04,
         }),
       );
     }

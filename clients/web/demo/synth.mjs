@@ -47,7 +47,11 @@ export class DemoSynthEngine {
       if (!AudioCtx) {
         return null;
       }
-      this.ctx = new AudioCtx();
+      try {
+        this.ctx = new AudioCtx({ latencyHint: 'interactive', sampleRate: 48000 });
+      } catch {
+        this.ctx = new AudioCtx();
+      }
       this.synthBus = this.ctx.createGain();
       this.synthBus.gain.value = 0.35;
       this.master = this.synthBus;
@@ -57,8 +61,18 @@ export class DemoSynthEngine {
       this.synthBus.connect(this.localGain);
       this.localGain.connect(this.ctx.destination);
     }
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
+    if (
+      (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') &&
+      typeof this.ctx.resume === 'function'
+    ) {
+      try {
+        const res = this.ctx.resume();
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {});
+        }
+      } catch {
+        // Ignore synchronous resume errors.
+      }
     }
     return this.ctx;
   }

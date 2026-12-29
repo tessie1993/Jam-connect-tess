@@ -36,6 +36,12 @@ export interface CcParameterSpec {
   is_14bit: boolean;
 }
 
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
 export interface HostConfig {
   displayName: string;
   appType: string;
@@ -46,8 +52,9 @@ export interface HostConfig {
   quantum?: number;
   defaultGuestPermissions?: number;
   audioLatencyCompMs?: number;
-  iceServers?: string[];
+  iceServers?: (string | IceServerConfig)[];
   iceGatherTimeoutMs?: number;
+  jitterBufferTargetMs?: number | null;
 }
 
 export interface GuestConfig {
@@ -57,8 +64,9 @@ export interface GuestConfig {
   supportedCc?: CcParameterSpec[];
   patternSchema?: string | null;
   audioLatencyCompMs?: number;
-  iceServers?: string[];
+  iceServers?: (string | IceServerConfig)[];
   iceGatherTimeoutMs?: number;
+  jitterBufferTargetMs?: number | null;
 }
 
 export interface PeerProfileUpdate {
@@ -249,6 +257,8 @@ export interface JamConnectorLike {
   setPeerPermissions(peerId: number, permissionsBits: number): void;
   setDefaultGuestPermissions(permissionsBits: number): void;
   kickPeer(peerId: number, reason: string): void;
+  restartIce?(peerId: number): void;
+  getPeerStats?(peerId: number): Promise<string>;
   disconnect(): void;
   tick?(): void;
   free?(): void;

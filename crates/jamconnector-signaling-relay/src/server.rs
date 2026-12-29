@@ -27,6 +27,9 @@ use tokio::task::JoinHandle;
 const MAX_HEADER_BYTES: usize = 8_192;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_TRACKED_RATE_LIMIT_IPS: usize = 10_000;
+const DEFAULT_TRUSTED_PROXY_HOPS: usize = 1;
+const DEFAULT_MAX_LONG_POLLS_PER_SESSION: usize = 4;
+const DEFAULT_MAX_LONG_POLLS_PER_IP: usize = 16;
 
 /// Configuration for [`RelayServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +58,14 @@ pub struct RelayServerConfig {
     pub max_concurrent_connections: usize,
     /// Trust `X-Forwarded-For` header for client IP extraction (only enable behind a trusted proxy).
     pub trust_forwarded_for: bool,
+    /// Number of trusted reverse-proxy hops appended to `X-Forwarded-For` (default: 1 = right-most hop).
+    pub trusted_proxy_hops: usize,
+    /// Maximum concurrent blocking long-poll (`?wait_ms=...`) waiters per session.
+    pub max_long_polls_per_session: usize,
+    /// Maximum concurrent blocking long-poll (`?wait_ms=...`) waiters per client IP.
+    pub max_long_polls_per_ip: usize,
+    /// Optional CORS origin allowlist. Empty allows `*` for backwards compatibility.
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for RelayServerConfig {
@@ -72,6 +83,10 @@ impl Default for RelayServerConfig {
             request_read_timeout: Duration::from_secs(5),
             max_concurrent_connections: 512,
             trust_forwarded_for: false,
+            trusted_proxy_hops: DEFAULT_TRUSTED_PROXY_HOPS,
+            max_long_polls_per_session: DEFAULT_MAX_LONG_POLLS_PER_SESSION,
+            max_long_polls_per_ip: DEFAULT_MAX_LONG_POLLS_PER_IP,
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -89,6 +104,8 @@ struct SessionEntry {
 struct RelayState {
     sessions: HashMap<String, SessionEntry>,
     rate_limits: HashMap<IpAddr, VecDeque<Instant>>,
+    active_long_polls_by_ip: HashMap<IpAddr, usize>,
+    active_long_polls_by_session: HashMap<String, usize>,
 }
 
 impl RelayState {
@@ -115,14 +132,24 @@ impl RelayState {
             !stamps.is_empty()
         });
 
-        if self.rate_limits.len() > MAX_TRACKED_RATE_LIMIT_IPS {
-            // Bound memory if flooded by unique source IPs.
-            let excess = self.rate_limits.len() - MAX_TRACKED_RATE_LIMIT_IPS;
-            let keys_to_remove: Vec<IpAddr> =
-                self.rate_limits.keys().take(excess).copied().collect();
-            for key in keys_to_remove {
-                self.rate_limits.remove(&key);
-            }
+        self.evict_excess_rate_limits(MAX_TRACKED_RATE_LIMIT_IPS);
+    }
+
+    fn evict_excess_rate_limits(&mut self, max_entries: usize) {
+        if self.rate_limits.len() <= max_entries {
+            return;
+        }
+        // Evict least-active entries first (fewest hits, then oldest last-seen)
+        // so one-shot spoofed IP floods cannot evict actively rate-limited abusers.
+        let excess = self.rate_limits.len() - max_entries;
+        let mut candidates: Vec<(usize, Option<Instant>, IpAddr)> = self
+            .rate_limits
+            .iter()
+            .map(|(&ip, stamps)| (stamps.len(), stamps.back().copied(), ip))
+            .collect();
+        candidates.sort_by_key(|&(count, last_seen, _)| (count, last_seen));
+        for (_, _, ip) in candidates.into_iter().take(excess) {
+            self.rate_limits.remove(&ip);
         }
     }
 
@@ -133,12 +160,15 @@ impl RelayState {
         max_requests: usize,
         window: Duration,
     ) -> Result<(), u64> {
-        if self.rate_limits.len() > MAX_TRACKED_RATE_LIMIT_IPS {
-            self.prune_rate_limits(now, window);
-        }
-
         if max_requests == 0 {
             return Err(window.as_secs().max(1));
+        }
+
+        if self.rate_limits.len() >= MAX_TRACKED_RATE_LIMIT_IPS
+            && !self.rate_limits.contains_key(&ip)
+        {
+            self.prune_rate_limits(now, window);
+            self.evict_excess_rate_limits(MAX_TRACKED_RATE_LIMIT_IPS.saturating_sub(1));
         }
 
         let stamps = self.rate_limits.entry(ip).or_default();
@@ -165,6 +195,58 @@ impl RelayState {
 
         stamps.push_back(now);
         Ok(())
+    }
+
+    fn try_acquire_long_poll(
+        &mut self,
+        ip: IpAddr,
+        code: &str,
+        max_per_ip: usize,
+        max_per_session: usize,
+    ) -> bool {
+        let ip_count = self.active_long_polls_by_ip.get(&ip).copied().unwrap_or(0);
+        if ip_count >= max_per_ip {
+            return false;
+        }
+        let session_count = self
+            .active_long_polls_by_session
+            .get(code)
+            .copied()
+            .unwrap_or(0);
+        if session_count >= max_per_session {
+            return false;
+        }
+        self.active_long_polls_by_ip.insert(ip, ip_count + 1);
+        self.active_long_polls_by_session
+            .insert(code.to_string(), session_count + 1);
+        true
+    }
+}
+
+fn decrement_counter<K>(map: &mut HashMap<K, usize>, key: &K)
+where
+    K: Eq + std::hash::Hash,
+{
+    if let Some(count) = map.get_mut(key) {
+        if *count <= 1 {
+            map.remove(key);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+struct LongPollGuard {
+    state: Arc<Mutex<RelayState>>,
+    ip: IpAddr,
+    code: String,
+}
+
+impl Drop for LongPollGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        decrement_counter(&mut guard.active_long_polls_by_ip, &self.ip);
+        decrement_counter(&mut guard.active_long_polls_by_session, &self.code);
     }
 }
 
@@ -359,12 +441,35 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OriginHeader {
+    Absent,
+    Single(String),
+    Multiple,
+}
+
 impl HttpRequest {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    fn origin_header(&self) -> OriginHeader {
+        let mut iter = self
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("origin"))
+            .map(|(_, v)| v.as_str());
+        let Some(first) = iter.next() else {
+            return OriginHeader::Absent;
+        };
+        if iter.next().is_some() {
+            OriginHeader::Multiple
+        } else {
+            OriginHeader::Single(first.to_string())
+        }
     }
 
     fn query_param(&self, key: &str) -> Option<&str> {
@@ -432,6 +537,7 @@ impl HttpResponse {
 
 enum ReadRequestError {
     BadRequest(String),
+    NotImplemented(String),
     PayloadTooLarge(String),
     LengthRequired,
     Timeout,
@@ -444,28 +550,71 @@ async fn handle_connection(
     state: Arc<Mutex<RelayState>>,
     config: Arc<RelayServerConfig>,
 ) {
-    let response = match read_http_request(&mut stream, &config).await {
-        Ok(req) => route_request(req, peer_addr, &state, &config).await,
-        Err(ReadRequestError::PayloadTooLarge(msg)) => {
-            HttpResponse::error(413, "Payload Too Large", "payload_too_large", msg)
+    let _ = stream.set_nodelay(true);
+    let (response, origin_header) = match read_http_request(&mut stream, &config).await {
+        Ok(req) => {
+            let origin_header = req.origin_header();
+            let Some(resp) = route_request(req, peer_addr, &mut stream, &state, &config).await
+            else {
+                return;
+            };
+            (resp, origin_header)
         }
-        Err(ReadRequestError::LengthRequired) => HttpResponse::error(
-            411,
-            "Length Required",
-            "length_required",
-            "Content-Length header is required",
+        Err(ReadRequestError::PayloadTooLarge(msg)) => (
+            HttpResponse::error(413, "Payload Too Large", "payload_too_large", msg),
+            OriginHeader::Absent,
         ),
-        Err(ReadRequestError::BadRequest(msg)) => {
-            HttpResponse::error(400, "Bad Request", "bad_request", msg)
-        }
-        Err(ReadRequestError::Timeout) => {
-            HttpResponse::error(408, "Request Timeout", "request_timeout", "read timed out")
-        }
+        Err(ReadRequestError::LengthRequired) => (
+            HttpResponse::error(
+                411,
+                "Length Required",
+                "length_required",
+                "Content-Length header is required",
+            ),
+            OriginHeader::Absent,
+        ),
+        Err(ReadRequestError::NotImplemented(msg)) => (
+            HttpResponse::error(501, "Not Implemented", "not_implemented", msg),
+            OriginHeader::Absent,
+        ),
+        Err(ReadRequestError::BadRequest(msg)) => (
+            HttpResponse::error(400, "Bad Request", "bad_request", msg),
+            OriginHeader::Absent,
+        ),
+        Err(ReadRequestError::Timeout) => (
+            HttpResponse::error(408, "Request Timeout", "request_timeout", "read timed out"),
+            OriginHeader::Absent,
+        ),
         Err(ReadRequestError::Io) => return,
     };
 
-    let _ = write_http_response(&mut stream, response).await;
+    let _ = write_http_response(&mut stream, response, &origin_header, &config).await;
     let _ = stream.shutdown().await;
+}
+
+fn is_http_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_valid_header_value(value: &str) -> bool {
+    !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 async fn read_http_request(
@@ -507,19 +656,32 @@ async fn read_http_request(
     let request_line = lines
         .next()
         .ok_or_else(|| ReadRequestError::BadRequest("missing request line".to_string()))?;
+    if request_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ReadRequestError::BadRequest(
+            "control characters in HTTP request line".to_string(),
+        ));
+    }
 
-    let mut req_parts = request_line.split_whitespace();
-    let method = req_parts
+    let mut req_parts = request_line.split(' ');
+    let method_raw = req_parts
         .next()
-        .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP method".to_string()))?
-        .to_ascii_uppercase();
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP method".to_string()))?;
+    if !method_raw.bytes().all(is_http_token_char) {
+        return Err(ReadRequestError::BadRequest(
+            "invalid HTTP method token".to_string(),
+        ));
+    }
+    let method = method_raw.to_ascii_uppercase();
     let target = req_parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| ReadRequestError::BadRequest("missing request target".to_string()))?;
     let version = req_parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP version".to_string()))?;
-    if req_parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    if req_parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
         return Err(ReadRequestError::BadRequest(
             "unsupported HTTP request line".to_string(),
         ));
@@ -550,26 +712,65 @@ async fn read_http_request(
                 "malformed HTTP header line".to_string(),
             ));
         };
-        let clean_name = name.trim().to_ascii_lowercase();
-        let clean_value = value.trim().to_string();
-        if clean_name.is_empty() {
+        // Reject empty header names, leading whitespace, whitespace before colon, and non-tchar bytes.
+        if name.is_empty() || !name.bytes().all(is_http_token_char) {
             return Err(ReadRequestError::BadRequest(
-                "empty header name".to_string(),
+                "invalid HTTP header name".to_string(),
             ));
         }
+        if !is_valid_header_value(value) {
+            return Err(ReadRequestError::BadRequest(
+                "control characters in HTTP header value".to_string(),
+            ));
+        }
+        let clean_name = name.to_ascii_lowercase();
+        let clean_value = value.trim_matches([' ', '\t']).to_string();
         headers.push((clean_name, clean_value));
     }
 
-    let transfer_encoding = headers
+    let te_values: Vec<&str> = headers
         .iter()
-        .find(|(k, _)| k == "transfer-encoding")
-        .map(|(_, v)| v.to_ascii_lowercase());
-    let is_chunked = transfer_encoding
-        .as_deref()
-        .is_some_and(|v| v.contains("chunked"));
+        .filter(|(k, _)| k == "transfer-encoding")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let cl_values: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k == "content-length")
+        .map(|(_, v)| v.as_str())
+        .collect();
 
-    let content_length = match headers.iter().find(|(k, _)| k == "content-length") {
-        Some((_, v)) => {
+    // RFC 9112 §6.3: reject messages containing both Transfer-Encoding and Content-Length.
+    if !te_values.is_empty() && !cl_values.is_empty() {
+        return Err(ReadRequestError::BadRequest(
+            "conflicting Transfer-Encoding and Content-Length headers".to_string(),
+        ));
+    }
+
+    // RFC 9112 §6.3: reject duplicate/conflicting Content-Length headers.
+    if cl_values.len() > 1 {
+        return Err(ReadRequestError::BadRequest(
+            "duplicate Content-Length headers are not allowed".to_string(),
+        ));
+    }
+
+    // RFC 9112 §6.1: accept only a single Transfer-Encoding: chunked coding.
+    let is_chunked = if te_values.is_empty() {
+        false
+    } else if te_values.len() == 1 && te_values[0].eq_ignore_ascii_case("chunked") {
+        true
+    } else {
+        return Err(ReadRequestError::NotImplemented(
+            "unsupported Transfer-Encoding header".to_string(),
+        ));
+    };
+
+    let content_length = match cl_values.first() {
+        Some(&v) => {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadRequestError::BadRequest(
+                    "invalid Content-Length header".to_string(),
+                ));
+            }
             let parsed = v.parse::<usize>().map_err(|_| {
                 ReadRequestError::BadRequest("invalid Content-Length header".to_string())
             })?;
@@ -608,16 +809,7 @@ async fn read_http_request(
     } else if let Some(len) = content_length {
         read_fixed_body(stream, remainder, len, config.request_read_timeout).await?
     } else if method == "POST" || method == "PUT" || method == "PATCH" {
-        if remainder.is_empty() {
-            return Err(ReadRequestError::LengthRequired);
-        }
-        if remainder.len() > config.max_payload_bytes {
-            return Err(ReadRequestError::PayloadTooLarge(format!(
-                "request body exceeds maximum {} bytes",
-                config.max_payload_bytes
-            )));
-        }
-        remainder.to_vec()
+        return Err(ReadRequestError::LengthRequired);
     } else {
         Vec::new()
     };
@@ -704,21 +896,59 @@ async fn read_chunked_body(
                 .ok_or_else(|| ReadRequestError::BadRequest("invalid chunk header".to_string()))?;
             let size_line = std::str::from_utf8(&raw[..line_end])
                 .map_err(|_| ReadRequestError::BadRequest("non-UTF8 chunk size".to_string()))?;
-            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let size_part = size_line.split(';').next().unwrap_or("");
+            if size_part.starts_with([' ', '\t']) {
+                return Err(ReadRequestError::BadRequest(
+                    "leading whitespace before chunk size".to_string(),
+                ));
+            }
+            let size_hex = size_part.trim_end_matches([' ', '\t']);
+            if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ReadRequestError::BadRequest(
+                    "invalid chunk size hex".to_string(),
+                ));
+            }
             let chunk_len = usize::from_str_radix(size_hex, 16)
                 .map_err(|_| ReadRequestError::BadRequest("invalid chunk size hex".to_string()))?;
             raw.drain(..line_end + 2);
 
             if chunk_len == 0 {
+                while raw.len() < 2 {
+                    let n = stream
+                        .read(&mut tmp)
+                        .await
+                        .map_err(|_| ReadRequestError::Io)?;
+                    if n == 0 {
+                        return Err(ReadRequestError::BadRequest(
+                            "unexpected EOF in chunk terminator".to_string(),
+                        ));
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                if &raw[..2] != b"\r\n" {
+                    return Err(ReadRequestError::BadRequest(
+                        "invalid chunk terminator".to_string(),
+                    ));
+                }
                 return Ok(decoded);
             }
-            if decoded.len().saturating_add(chunk_len) > max_bytes {
+            let Some(new_total) = decoded.len().checked_add(chunk_len) else {
+                return Err(ReadRequestError::BadRequest(
+                    "chunk size overflows platform bounds".to_string(),
+                ));
+            };
+            let Some(needed) = chunk_len.checked_add(2) else {
+                return Err(ReadRequestError::BadRequest(
+                    "chunk size overflows platform bounds".to_string(),
+                ));
+            };
+            if new_total > max_bytes {
                 return Err(ReadRequestError::PayloadTooLarge(format!(
                     "chunked body exceeds maximum {max_bytes} bytes"
                 )));
             }
 
-            while raw.len() < chunk_len + 2 {
+            while raw.len() < needed {
                 let n = stream
                     .read(&mut tmp)
                     .await
@@ -731,13 +961,13 @@ async fn read_chunked_body(
                 raw.extend_from_slice(&tmp[..n]);
             }
 
-            if &raw[chunk_len..chunk_len + 2] != b"\r\n" {
+            if &raw[chunk_len..needed] != b"\r\n" {
                 return Err(ReadRequestError::BadRequest(
                     "missing CRLF after chunk data".to_string(),
                 ));
             }
             decoded.extend_from_slice(&raw[..chunk_len]);
-            raw.drain(..chunk_len + 2);
+            raw.drain(..needed);
         }
     })
     .await
@@ -747,13 +977,10 @@ async fn read_chunked_body(
 async fn route_request(
     req: HttpRequest,
     peer_addr: SocketAddr,
+    stream: &mut TcpStream,
     state: &Arc<Mutex<RelayState>>,
     config: &RelayServerConfig,
-) -> HttpResponse {
-    if req.method == "OPTIONS" {
-        return HttpResponse::no_content();
-    }
-
+) -> Option<HttpResponse> {
     let segments: Vec<&str> = req
         .path
         .trim_matches('/')
@@ -761,24 +988,29 @@ async fn route_request(
         .filter(|s| !s.is_empty())
         .collect();
 
-    if segments.as_slice() == ["healthz"] {
+    if segments.as_slice() == ["healthz"] && req.method != "OPTIONS" {
         if req.method != "GET" {
-            return method_not_allowed("GET");
+            return Some(method_not_allowed("GET"));
         }
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         guard.prune_expired_sessions(Instant::now());
-        return HttpResponse::json(
+        return Some(HttpResponse::json(
             200,
             "OK",
             &HealthResponse {
                 status: "ok".to_string(),
                 active_sessions: guard.sessions.len(),
             },
-        );
+        ));
     }
 
-    // Enforce per-IP sliding-window rate limit across all /v1/... endpoints.
-    let client_ip = extract_client_ip(peer_addr, &req, config.trust_forwarded_for);
+    // Enforce per-IP sliding-window rate limit across OPTIONS preflight and /v1/... endpoints.
+    let client_ip = extract_client_ip(
+        peer_addr,
+        &req,
+        config.trust_forwarded_for,
+        config.trusted_proxy_hops,
+    );
     {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(retry_after) = guard.check_rate_limit(
@@ -787,38 +1019,73 @@ async fn route_request(
             config.rate_limit_max_requests,
             config.rate_limit_window,
         ) {
-            return HttpResponse::error(
-                429,
-                "Too Many Requests",
-                "rate_limited",
-                format!("rate limit exceeded; retry after {retry_after}s"),
-            )
-            .with_header("Retry-After", retry_after.to_string());
+            return Some(
+                HttpResponse::error(
+                    429,
+                    "Too Many Requests",
+                    "rate_limited",
+                    format!("rate limit exceeded; retry after {retry_after}s"),
+                )
+                .with_header("Retry-After", retry_after.to_string()),
+            );
         }
     }
 
+    match req.origin_header() {
+        OriginHeader::Multiple => {
+            return Some(HttpResponse::error(
+                403,
+                "Forbidden",
+                "origin_not_allowed",
+                "multiple Origin headers are not allowed",
+            ));
+        }
+        OriginHeader::Single(origin) => {
+            if !config.allowed_origins.is_empty()
+                && resolve_allowed_origin(&config.allowed_origins, &origin).is_none()
+            {
+                return Some(HttpResponse::error(
+                    403,
+                    "Forbidden",
+                    "origin_not_allowed",
+                    "Origin is not allowed by relay CORS policy",
+                ));
+            }
+        }
+        OriginHeader::Absent => {}
+    }
+
+    if req.method == "OPTIONS" {
+        return Some(HttpResponse::no_content());
+    }
+
     match segments.as_slice() {
-        ["v1", "sessions"] => match req.method.as_str() {
+        ["v1", "sessions"] => Some(match req.method.as_str() {
             "POST" => handle_create_session(req, state, config),
             _ => method_not_allowed("POST"),
-        },
+        }),
         ["v1", "sessions", raw_code] => {
             let code = normalize_code_lookup(raw_code);
-            match req.method.as_str() {
+            Some(match req.method.as_str() {
                 "GET" => handle_get_session(&req, &code, state),
                 "DELETE" => handle_delete_session(&req, &code, state),
                 _ => method_not_allowed("GET, DELETE"),
-            }
+            })
         }
         ["v1", "sessions", raw_code, "answers"] => {
             let code = normalize_code_lookup(raw_code);
             match req.method.as_str() {
-                "POST" => handle_submit_answer(&req, &code, state, config),
-                "GET" => handle_poll_answers(&req, &code, state, config).await,
-                _ => method_not_allowed("GET, POST"),
+                "POST" => Some(handle_submit_answer(&req, &code, state, config)),
+                "GET" => handle_poll_answers(&req, &code, client_ip, stream, state, config).await,
+                _ => Some(method_not_allowed("GET, POST")),
             }
         }
-        _ => HttpResponse::error(404, "Not Found", "not_found", "unknown relay endpoint"),
+        _ => Some(HttpResponse::error(
+            404,
+            "Not Found",
+            "not_found",
+            "unknown relay endpoint",
+        )),
     }
 }
 
@@ -1009,107 +1276,8 @@ fn handle_submit_answer(
         );
     }
 
-    let now = Instant::now();
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-
-    let notify = match lookup_live_session(&mut guard, code, now) {
-        SessionLookup::Missing => {
-            return HttpResponse::error(404, "Not Found", "session_not_found", "session not found");
-        }
-        SessionLookup::Expired => {
-            return HttpResponse::error(410, "Gone", "session_expired", "session expired");
-        }
-        SessionLookup::Active(session) => {
-            let Some(provided) = req.header(HEADER_TOKEN) else {
-                return HttpResponse::error(
-                    401,
-                    "Unauthorized",
-                    "missing_token",
-                    "missing X-JamConnect-Token header",
-                );
-            };
-            if !constant_time_eq(&session.token, provided) {
-                return HttpResponse::error(
-                    403,
-                    "Forbidden",
-                    "invalid_token",
-                    "invalid session token",
-                );
-            }
-
-            let parsed: SubmitAnswerRequest = match serde_json::from_slice(&req.body) {
-                Ok(val) => val,
-                Err(err) => {
-                    return HttpResponse::error(
-                        400,
-                        "Bad Request",
-                        "invalid_json",
-                        format!("malformed JSON request body: {err}"),
-                    );
-                }
-            };
-
-            let canonical_answer = match validate_compact_answer(&parsed.answer) {
-                Ok(ans) => ans,
-                Err(err) => {
-                    return HttpResponse::error(
-                        400,
-                        "Bad Request",
-                        "invalid_answer",
-                        format!("invalid JA1 answer payload: {err}"),
-                    );
-                }
-            };
-
-            if session.answers.len() >= config.max_answers_per_session {
-                return HttpResponse::error(
-                    429,
-                    "Too Many Requests",
-                    "answer_queue_full",
-                    "session answer queue is full",
-                )
-                .with_header("Retry-After", "1");
-            }
-
-            session.answers.push_back(canonical_answer);
-            session.notify.clone()
-        }
-    };
-
-    drop(guard);
-    notify.notify_waiters();
-
-    HttpResponse::json(
-        202,
-        "Accepted",
-        &SubmitAnswerResponse {
-            status: "queued".to_string(),
-        },
-    )
-}
-
-async fn handle_poll_answers(
-    req: &HttpRequest,
-    code: &str,
-    state: &Arc<Mutex<RelayState>>,
-    config: &RelayServerConfig,
-) -> HttpResponse {
-    let wait_duration = match req.query_param("wait_ms") {
-        Some(raw) if !raw.is_empty() => match raw.parse::<u64>() {
-            Ok(ms) => Duration::from_millis(ms).min(config.max_poll_wait),
-            Err(_) => {
-                return HttpResponse::error(
-                    400,
-                    "Bad Request",
-                    "invalid_wait_ms",
-                    "wait_ms query parameter must be an unsigned integer",
-                );
-            }
-        },
-        _ => Duration::ZERO,
-    };
-
-    let (notify, deadline) = {
+    // Brief lock: verify session exists/is live and authenticate token before CPU-heavy decoding.
+    {
         let now = Instant::now();
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         match lookup_live_session(&mut guard, code, now) {
@@ -1125,48 +1293,221 @@ async fn handle_poll_answers(
                 return HttpResponse::error(410, "Gone", "session_expired", "session expired");
             }
             SessionLookup::Active(session) => {
-                let Some(provided) = req.header(HEADER_HOST_SECRET) else {
+                let Some(provided) = req.header(HEADER_TOKEN) else {
                     return HttpResponse::error(
+                        401,
+                        "Unauthorized",
+                        "missing_token",
+                        "missing X-JamConnect-Token header",
+                    );
+                };
+                if !constant_time_eq(&session.token, provided) {
+                    return HttpResponse::error(
+                        403,
+                        "Forbidden",
+                        "invalid_token",
+                        "invalid session token",
+                    );
+                }
+            }
+        }
+    }
+
+    // Decode JSON and validate compact JA1 answer payload without holding RelayState mutex.
+    let parsed: SubmitAnswerRequest = match serde_json::from_slice(&req.body) {
+        Ok(val) => val,
+        Err(err) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                format!("malformed JSON request body: {err}"),
+            );
+        }
+    };
+
+    let canonical_answer = match validate_compact_answer(&parsed.answer) {
+        Ok(ans) => ans,
+        Err(err) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_answer",
+                format!("invalid JA1 answer payload: {err}"),
+            );
+        }
+    };
+
+    // Brief lock: re-verify session is still live and enqueue the validated answer.
+    let notify = {
+        let now = Instant::now();
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        match lookup_live_session(&mut guard, code, now) {
+            SessionLookup::Missing => {
+                return HttpResponse::error(
+                    404,
+                    "Not Found",
+                    "session_not_found",
+                    "session not found",
+                );
+            }
+            SessionLookup::Expired => {
+                return HttpResponse::error(410, "Gone", "session_expired", "session expired");
+            }
+            SessionLookup::Active(session) => {
+                let Some(provided) = req.header(HEADER_TOKEN) else {
+                    return HttpResponse::error(
+                        401,
+                        "Unauthorized",
+                        "missing_token",
+                        "missing X-JamConnect-Token header",
+                    );
+                };
+                if !constant_time_eq(&session.token, provided) {
+                    return HttpResponse::error(
+                        403,
+                        "Forbidden",
+                        "invalid_token",
+                        "invalid session token",
+                    );
+                }
+                if session.answers.len() >= config.max_answers_per_session {
+                    return HttpResponse::error(
+                        429,
+                        "Too Many Requests",
+                        "answer_queue_full",
+                        "session answer queue is full",
+                    )
+                    .with_header("Retry-After", "1");
+                }
+                session.answers.push_back(canonical_answer);
+                session.notify.clone()
+            }
+        }
+    };
+
+    notify.notify_waiters();
+
+    HttpResponse::json(
+        202,
+        "Accepted",
+        &SubmitAnswerResponse {
+            status: "queued".to_string(),
+        },
+    )
+}
+
+async fn handle_poll_answers(
+    req: &HttpRequest,
+    code: &str,
+    client_ip: IpAddr,
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<RelayState>>,
+    config: &RelayServerConfig,
+) -> Option<HttpResponse> {
+    let wait_duration = match req.query_param("wait_ms") {
+        Some(raw) if !raw.is_empty() => match raw.parse::<u64>() {
+            Ok(ms) => Duration::from_millis(ms).min(config.max_poll_wait),
+            Err(_) => {
+                return Some(HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "invalid_wait_ms",
+                    "wait_ms query parameter must be an unsigned integer",
+                ));
+            }
+        },
+        _ => Duration::ZERO,
+    };
+
+    let (notify, deadline, _poll_guard) = {
+        let now = Instant::now();
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let (notify, deadline) = match lookup_live_session(&mut guard, code, now) {
+            SessionLookup::Missing => {
+                return Some(HttpResponse::error(
+                    404,
+                    "Not Found",
+                    "session_not_found",
+                    "session not found",
+                ));
+            }
+            SessionLookup::Expired => {
+                return Some(HttpResponse::error(
+                    410,
+                    "Gone",
+                    "session_expired",
+                    "session expired",
+                ));
+            }
+            SessionLookup::Active(session) => {
+                let Some(provided) = req.header(HEADER_HOST_SECRET) else {
+                    return Some(HttpResponse::error(
                         401,
                         "Unauthorized",
                         "missing_host_secret",
                         "missing X-JamConnect-Host-Secret header",
-                    );
+                    ));
                 };
                 if !constant_time_eq(&session.host_secret, provided) {
-                    return HttpResponse::error(
+                    return Some(HttpResponse::error(
                         403,
                         "Forbidden",
                         "invalid_host_secret",
                         "invalid host secret",
-                    );
+                    ));
                 }
 
                 if !session.answers.is_empty() {
                     let drained: Vec<String> = session.answers.drain(..).collect();
-                    return HttpResponse::json(
+                    return Some(HttpResponse::json(
                         200,
                         "OK",
                         &PollAnswersResponse { answers: drained },
-                    );
+                    ));
                 }
 
                 if wait_duration.is_zero() {
-                    return HttpResponse::json(
+                    return Some(HttpResponse::json(
                         200,
                         "OK",
                         &PollAnswersResponse {
                             answers: Vec::new(),
                         },
-                    );
+                    ));
                 }
 
                 let deadline = session.expires_at.min(now + wait_duration);
                 (session.notify.clone(), deadline)
             }
+        };
+
+        if !guard.try_acquire_long_poll(
+            client_ip,
+            code,
+            config.max_long_polls_per_ip,
+            config.max_long_polls_per_session,
+        ) {
+            return Some(
+                HttpResponse::error(
+                    429,
+                    "Too Many Requests",
+                    "too_many_long_polls",
+                    "concurrent long-poll limit reached",
+                )
+                .with_header("Retry-After", "1"),
+            );
         }
+
+        let poll_guard = LongPollGuard {
+            state: state.clone(),
+            ip: client_ip,
+            code: code.to_string(),
+        };
+        (notify, deadline, poll_guard)
     };
 
+    let mut eof_buf = [0u8; 1];
     loop {
         let notified = notify.notified();
         tokio::pin!(notified);
@@ -1177,24 +1518,29 @@ async fn handle_poll_answers(
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             match lookup_live_session(&mut guard, code, now) {
                 SessionLookup::Missing => {
-                    return HttpResponse::error(
+                    return Some(HttpResponse::error(
                         404,
                         "Not Found",
                         "session_not_found",
                         "session closed",
-                    );
+                    ));
                 }
                 SessionLookup::Expired => {
-                    return HttpResponse::error(410, "Gone", "session_expired", "session expired");
+                    return Some(HttpResponse::error(
+                        410,
+                        "Gone",
+                        "session_expired",
+                        "session expired",
+                    ));
                 }
                 SessionLookup::Active(session) => {
                     if !session.answers.is_empty() {
                         let drained: Vec<String> = session.answers.drain(..).collect();
-                        return HttpResponse::json(
+                        return Some(HttpResponse::json(
                             200,
                             "OK",
                             &PollAnswersResponse { answers: drained },
-                        );
+                        ));
                     }
                 }
             }
@@ -1208,12 +1554,15 @@ async fn handle_poll_answers(
         tokio::select! {
             _ = &mut notified => {}
             _ = tokio::time::sleep(remaining) => break,
+            // Abort immediately on client EOF, reset, or unexpected extra bytes so
+            // `_poll_guard` drops right away instead of holding the slot until wait_ms.
+            _ = stream.read(&mut eof_buf) => return None,
         }
     }
 
     let now = Instant::now();
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    match lookup_live_session(&mut guard, code, now) {
+    Some(match lookup_live_session(&mut guard, code, now) {
         SessionLookup::Missing => {
             HttpResponse::error(404, "Not Found", "session_not_found", "session closed")
         }
@@ -1224,7 +1573,7 @@ async fn handle_poll_answers(
             let drained: Vec<String> = session.answers.drain(..).collect();
             HttpResponse::json(200, "OK", &PollAnswersResponse { answers: drained })
         }
-    }
+    })
 }
 
 fn handle_delete_session(
@@ -1298,15 +1647,43 @@ fn normalize_code_lookup(raw: &str) -> String {
     raw.trim().to_ascii_uppercase()
 }
 
+fn resolve_allowed_origin<'a>(allowed_origins: &'a [String], origin: &str) -> Option<&'a str> {
+    let normalized = origin.trim().trim_end_matches('/');
+    if normalized.is_empty() {
+        return None;
+    }
+    allowed_origins
+        .iter()
+        .find(|allowed| {
+            allowed
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(normalized)
+        })
+        .map(String::as_str)
+}
+
 fn extract_client_ip(
     peer_addr: SocketAddr,
     req: &HttpRequest,
     trust_forwarded_for: bool,
+    trusted_proxy_hops: usize,
 ) -> IpAddr {
     let ip = if trust_forwarded_for {
-        req.header("x-forwarded-for")
-            .and_then(|val| val.split(',').next())
-            .and_then(|first| first.trim().parse::<IpAddr>().ok())
+        // Walk all X-Forwarded-For header values from right to left so client-injected
+        // left-most entries cannot spoof rate-limit buckets behind a reverse proxy.
+        let hops = trusted_proxy_hops.max(1);
+        let mut entries = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "x-forwarded-for")
+            .flat_map(|(_, val)| val.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .rev();
+        entries
+            .nth(hops - 1)
+            .and_then(|entry| entry.parse::<IpAddr>().ok())
             .unwrap_or_else(|| peer_addr.ip())
     } else {
         peer_addr.ip()
@@ -1335,19 +1712,41 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
 async fn write_http_response(
     stream: &mut TcpStream,
     response: HttpResponse,
+    origin_header: &OriginHeader,
+    config: &RelayServerConfig,
 ) -> Result<(), std::io::Error> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n\
          Connection: close\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, X-JamConnect-Token, X-JamConnect-Host-Secret\r\n",
+         X-Content-Type-Options: nosniff\r\n",
         response.status,
         response.reason,
         response.body.len(),
     );
+    if matches!(origin_header, OriginHeader::Multiple) {
+        head.push_str("Vary: Origin\r\n");
+    } else if config.allowed_origins.is_empty() {
+        head.push_str(
+            "Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type, X-JamConnect-Token, X-JamConnect-Host-Secret\r\n",
+        );
+    } else {
+        head.push_str("Vary: Origin\r\n");
+        if let OriginHeader::Single(origin) = origin_header
+            && let Some(allowed) = resolve_allowed_origin(&config.allowed_origins, origin)
+        {
+            head.push_str("Access-Control-Allow-Origin: ");
+            head.push_str(allowed);
+            head.push_str(
+                "\r\n\
+                 Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+                 Access-Control-Allow-Headers: Content-Type, X-JamConnect-Token, X-JamConnect-Host-Secret\r\n",
+            );
+        }
+    }
     if !response.body.is_empty() {
         head.push_str("Content-Type: application/json; charset=utf-8\r\n");
     }
@@ -1364,4 +1763,153 @@ async fn write_http_response(
         stream.write_all(&response.body).await?;
     }
     stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn make_req(headers: Vec<(&str, &str)>) -> HttpRequest {
+        HttpRequest {
+            method: "GET".to_string(),
+            path: "/v1/sessions".to_string(),
+            query: None,
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn header_validation_helpers_reject_whitespace_and_control_chars() {
+        assert!("X-JamConnect-Token".bytes().all(is_http_token_char));
+        assert!(!"X-Bad Name".bytes().all(is_http_token_char));
+        assert!(!"X-Bad\t".bytes().all(is_http_token_char));
+        assert!(!"X-Bad:".bytes().all(is_http_token_char));
+        assert!(is_valid_header_value("normal value\twith tab"));
+        assert!(!is_valid_header_value("bad\rvalue"));
+        assert!(!is_valid_header_value("bad\nvalue"));
+        assert!(!is_valid_header_value("bad\0value"));
+        assert!(!is_valid_header_value("bad\x7fvalue"));
+    }
+
+    #[test]
+    fn extract_client_ip_uses_right_most_trusted_hop_and_falls_back_safely() {
+        let peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 40000));
+
+        // Untrusted ignores X-Forwarded-For completely.
+        let req = make_req(vec![("x-forwarded-for", "1.2.3.4, 203.0.113.5")]);
+        assert_eq!(extract_client_ip(peer, &req, false, 1), peer.ip());
+
+        // Trusted with 1 hop takes right-most IP, ignoring spoofed left-most entry.
+        assert_eq!(
+            extract_client_ip(peer, &req, true, 1),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))
+        );
+
+        // Multiple X-Forwarded-For header lines still pick the right-most appended hop.
+        let multi = make_req(vec![
+            ("x-forwarded-for", "1.2.3.4"),
+            ("x-forwarded-for", "203.0.113.9"),
+        ]);
+        assert_eq!(
+            extract_client_ip(peer, &multi, true, 1),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))
+        );
+
+        // 2 trusted proxy hops skips the nearest proxy IP and picks the client IP.
+        let two_hops = make_req(vec![(
+            "x-forwarded-for",
+            "1.2.3.4, 203.0.113.7, 198.51.100.2",
+        )]);
+        assert_eq!(
+            extract_client_ip(peer, &two_hops, true, 2),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
+        );
+
+        // Unparseable right-most entry falls back to peer socket IP rather than left-most spoof.
+        let poisoned = make_req(vec![("x-forwarded-for", "1.2.3.4, not-an-ip")]);
+        assert_eq!(extract_client_ip(peer, &poisoned, true, 1), peer.ip());
+
+        // IPv4-mapped IPv6 peer address normalizes to IPv4.
+        let mapped_peer =
+            SocketAddr::from((Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001), 1234));
+        assert_eq!(
+            extract_client_ip(mapped_peer, &make_req(vec![]), true, 1),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+        );
+    }
+
+    #[test]
+    fn rate_limit_eviction_preserves_heavy_offender_over_single_hit_entries() {
+        let mut state = RelayState::default();
+        let now = Instant::now();
+        let abuser = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        let mut abuser_stamps = VecDeque::new();
+        for _ in 0..10 {
+            abuser_stamps.push_back(now);
+        }
+        state.rate_limits.insert(abuser, abuser_stamps);
+
+        for i in 1..=5_u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, i));
+            let mut stamps = VecDeque::new();
+            stamps.push_back(now);
+            state.rate_limits.insert(ip, stamps);
+        }
+
+        state.evict_excess_rate_limits(3);
+        assert_eq!(state.rate_limits.len(), 3);
+        assert!(state.rate_limits.contains_key(&abuser));
+    }
+
+    #[test]
+    fn resolve_allowed_origin_matches_case_insensitively_and_rejects_unlisted() {
+        let allow = vec!["https://jam.example.com".to_string()];
+        assert_eq!(
+            resolve_allowed_origin(&allow, "https://jam.example.com"),
+            Some("https://jam.example.com")
+        );
+        assert_eq!(
+            resolve_allowed_origin(&allow, "HTTPS://JAM.EXAMPLE.COM/"),
+            Some("https://jam.example.com")
+        );
+        assert_eq!(
+            resolve_allowed_origin(&allow, "https://evil.example.com"),
+            None
+        );
+        assert_eq!(resolve_allowed_origin(&allow, "   "), None);
+    }
+
+    #[test]
+    fn long_poll_guard_enforces_caps_and_cleans_up_on_drop() {
+        let state = Arc::new(Mutex::new(RelayState::default()));
+        let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        {
+            let mut g = state.lock().expect("lock");
+            assert!(g.try_acquire_long_poll(ip, "ABCDEF", 2, 1));
+            assert!(!g.try_acquire_long_poll(ip, "ABCDEF", 2, 1)); // per-session cap
+            assert!(g.try_acquire_long_poll(ip, "XYZ234", 2, 1));
+            assert!(!g.try_acquire_long_poll(ip, "QRS567", 2, 1)); // per-IP cap
+        }
+        let guard_1 = LongPollGuard {
+            state: state.clone(),
+            ip,
+            code: "ABCDEF".to_string(),
+        };
+        let guard_2 = LongPollGuard {
+            state: state.clone(),
+            ip,
+            code: "XYZ234".to_string(),
+        };
+        drop(guard_1);
+        drop(guard_2);
+
+        let g = state.lock().expect("lock");
+        assert!(g.active_long_polls_by_ip.is_empty());
+        assert!(g.active_long_polls_by_session.is_empty());
+    }
 }

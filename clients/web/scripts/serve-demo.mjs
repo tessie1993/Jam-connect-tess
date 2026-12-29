@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,43 +31,110 @@ const TRAILING_SLASH_REDIRECTS = new Set([
   '/apps/jamBASS',
 ]);
 
-const server = http.createServer(async (req, res) => {
-  const urlPath = (req.url || '/').split('?')[0];
-  if (urlPath === '/') {
-    res.writeHead(302, { Location: '/demo/' });
-    res.end();
-    return;
-  }
-  if (TRAILING_SLASH_REDIRECTS.has(urlPath)) {
-    res.writeHead(302, { Location: `${urlPath}/` });
-    res.end();
-    return;
-  }
-
-  const relativePath = urlPath.endsWith('/') ? `${urlPath}index.html` : urlPath;
-  const resolved = path.resolve(ROOT_DIR, `.${relativePath}`);
-  if (!resolved.startsWith(ROOT_DIR)) {
-    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Forbidden');
-    return;
-  }
-
-  try {
-    const body = await readFile(resolved);
-    const ext = path.extname(resolved).toLowerCase();
-    res.writeHead(200, {
-      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-cache',
-    });
-    res.end(body);
-  } catch {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not found');
-  }
+// Note: COEP uses `credentialless` (not `require-corp`) so existing apps'
+// external CDN scripts keep loading in dev mode. For self-hosted production
+// deployments, tighten to `require-corp` and drop external hosts from CSP.
+export const SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'microphone=(self), camera=(self), geolocation=()',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'credentialless',
+  'Content-Security-Policy': [
+    "default-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com https://unpkg.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
+    "worker-src 'self' blob:",
+    "connect-src 'self' https: wss:",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+  ].join('; '),
 });
 
-server.listen(PORT, () => {
-  console.log(`JamConnect Web Demo running at http://localhost:${PORT}/demo/`);
-  console.log(`JamConnect Migrated Apps running at http://localhost:${PORT}/apps/`);
-  console.log('Open two browser tabs to test Host <-> Guest WebRTC sync via JC1:/JA1: copy/paste or QR.');
-});
+function writeTextError(res, status, message, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    ...SECURITY_HEADERS,
+    ...extraHeaders,
+  });
+  res.end(message);
+}
+
+export function createDemoServer(rootDir = ROOT_DIR) {
+  const normalizedRoot = path.resolve(rootDir);
+  return http.createServer(async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      writeTextError(res, 405, 'Method Not Allowed', { Allow: 'GET, HEAD' });
+      return;
+    }
+
+    const rawUrlPath = (req.url || '/').split('?')[0];
+    let urlPath;
+    try {
+      urlPath = decodeURIComponent(rawUrlPath);
+    } catch {
+      writeTextError(res, 400, 'Bad Request');
+      return;
+    }
+
+    if (urlPath.includes('\0')) {
+      writeTextError(res, 400, 'Bad Request');
+      return;
+    }
+
+    if (urlPath === '/') {
+      res.writeHead(302, { Location: '/demo/', ...SECURITY_HEADERS });
+      res.end();
+      return;
+    }
+    if (TRAILING_SLASH_REDIRECTS.has(urlPath)) {
+      res.writeHead(302, { Location: `${urlPath}/`, ...SECURITY_HEADERS });
+      res.end();
+      return;
+    }
+
+    const relativePath = urlPath.endsWith('/') ? `${urlPath}index.html` : urlPath;
+    const resolved = path.resolve(normalizedRoot, `.${relativePath}`);
+    if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path.sep)) {
+      writeTextError(res, 403, 'Forbidden');
+      return;
+    }
+
+    try {
+      const [realRoot, realResolved] = await Promise.all([
+        realpath(normalizedRoot),
+        realpath(resolved),
+      ]);
+      if (realResolved !== realRoot && !realResolved.startsWith(realRoot + path.sep)) {
+        writeTextError(res, 403, 'Forbidden');
+        return;
+      }
+
+      const body = await readFile(realResolved);
+      const ext = path.extname(realResolved).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+        ...SECURITY_HEADERS,
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    } catch {
+      writeTextError(res, 404, 'Not found');
+    }
+  });
+}
+
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  const server = createDemoServer(ROOT_DIR);
+  server.listen(PORT, () => {
+    console.log(`JamConnect Web Demo running at http://localhost:${PORT}/demo/`);
+    console.log(`JamConnect Migrated Apps running at http://localhost:${PORT}/apps/`);
+    console.log('Open two browser tabs to test Host <-> Guest WebRTC sync via JC1:/JA1: copy/paste or QR.');
+  });
+}

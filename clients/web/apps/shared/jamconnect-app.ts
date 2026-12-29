@@ -360,6 +360,7 @@ export class JamConnectApp {
   private _swingPct = 0;
   private _activeAudioStreamTarget: number | null = null;
   private _pendingAudioStreamTarget: number | null = null;
+  private _audioStreamSeq = 0;
   private _prevRole: ModalViewState['role'] = 'idle';
   private _keyboardOctave: number;
   private _activeKeyboardNotes = new Map<string, KeyboardPianoNote>();
@@ -637,6 +638,18 @@ export class JamConnectApp {
     this.controller.setAudioRouting(enabled, mixerPeerId);
   }
 
+  private _canStreamToTarget(target: number): boolean {
+    const state = this.controller.getState();
+    return (
+      Boolean(this._connector) &&
+      state.role !== 'idle' &&
+      state.audioRouting.enabled &&
+      state.audioRouting.mixerPeerId === target &&
+      state.assignedPeerId !== target &&
+      (state.role === 'host' || (state.localPermissions & Permissions.CAN_STREAM_AUDIO) !== 0)
+    );
+  }
+
   private async _syncOutboundAudioStream(routing: AudioRoutingState): Promise<void> {
     const state = this.controller.getState();
     const canStream =
@@ -664,28 +677,49 @@ export class JamConnectApp {
     }
 
     const stream = this.audioGraph.getAudioStream();
-    if (!stream || !this._connector) return;
+    const connector = this._connector;
+    if (!stream || !connector) return;
 
+    const seq = ++this._audioStreamSeq;
     this._pendingAudioStreamTarget = target;
     try {
-      await this._connector.startAudioStream(stream, target);
-      if (this._pendingAudioStreamTarget === target) {
+      await connector.startAudioStream(stream, target);
+      if (
+        this._audioStreamSeq === seq &&
+        this._connector === connector &&
+        this._canStreamToTarget(target)
+      ) {
         this._activeAudioStreamTarget = target;
         this.audioGraph.setLocalSpeakerMuted(true);
+      } else {
+        const targetStillOwned =
+          this._connector === connector &&
+          (this._pendingAudioStreamTarget === target || this._activeAudioStreamTarget === target);
+        if (!targetStillOwned) {
+          try {
+            connector.stopAudioStream(target);
+          } catch {
+            // Ignore teardown errors for superseded/disconnected stream.
+          }
+        }
       }
     } catch (err) {
-      this.jamTab.showError(`Audio stream notice: ${String(err)}`);
+      if (this._audioStreamSeq === seq && this._connector === connector) {
+        this.jamTab.showError(`Audio stream notice: ${String(err)}`);
+      }
     } finally {
-      if (this._pendingAudioStreamTarget === target) {
+      if (this._audioStreamSeq === seq) {
         this._pendingAudioStreamTarget = null;
       }
     }
   }
 
   private _stopOutboundAudioStream(): void {
-    if (this._activeAudioStreamTarget !== null) {
+    this._audioStreamSeq += 1;
+    const target = this._activeAudioStreamTarget;
+    if (target !== null) {
       try {
-        this._connector?.stopAudioStream(this._activeAudioStreamTarget);
+        this._connector?.stopAudioStream(target);
       } catch {
         // Ignore teardown errors.
       }
@@ -1208,6 +1242,18 @@ export class JamConnectApp {
     this.sequencer?.render();
     this.scheduler.start();
     this._attachKeyboardListeners();
+    if (
+      !this._pageHideHandler &&
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      this._pageHideHandler = () => {
+        if (this.isConnected) {
+          this.disconnectSession();
+        }
+      };
+      window.addEventListener('pagehide', this._pageHideHandler);
+    }
   }
 
   //// ------------------------
@@ -1349,6 +1395,8 @@ export class JamConnectApp {
     this.audioGraph.onMidiNoteOff(1, noteName, now);
     this.sendLiveMidiNote(midiNote, 0, false, 0);
   }
+
+  private _pageHideHandler: (() => void) | null = null;
 
   drawStep(stepIdx: number, _time: number): void {
     this.sequencer?.turnStepLedOff();

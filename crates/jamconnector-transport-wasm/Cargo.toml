@@ -15,6 +15,7 @@ wasm-bindgen-futures.workspace = true
 [dependencies.web-sys]
 workspace = true
 features = [
+    "Event",
     "MediaStream",
     "MediaStreamTrack",
     "MessageEvent",
@@ -27,14 +28,19 @@ features = [
     "RtcDataChannelType",
     "RtcIceCandidate",
     "RtcIceCandidateInit",
+    "RtcIceConnectionState",
     "RtcIceGatheringState",
     "RtcPeerConnection",
     "RtcPeerConnectionIceEvent",
+    "RtcPeerConnectionState",
     "RtcRtpReceiver",
     "RtcRtpSender",
     "RtcSdpType",
     "RtcSessionDescription",
     "RtcSessionDescriptionInit",
+    "RtcSignalingState",
+    "RtcStatsReport",
     "RtcTrackEvent",
     "Window",
+    "console",
 ]

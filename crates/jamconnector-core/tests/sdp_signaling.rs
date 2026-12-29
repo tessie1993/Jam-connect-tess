@@ -69,11 +69,12 @@ fn chrome_offer_sdp_filters_prioritizes_compresses_and_reconstructs_idempotently
     assert_eq!(compact.fingerprint[0], 0xAA);
     assert_eq!(compact.fingerprint[31], 0x01);
 
-    // Filtered & prioritized to at most 4 UDP candidates:
+    // Filtered & prioritized to at most 4 UDP candidates with reserved slots for
+    // best host, srflx, and relay (plus the next highest-ranked candidate):
     // 1. Private IPv4 host (deduplicated keeping higher priority 2122260223)
-    // 2. mDNS UUID host
-    // 3. IPv4 srflx
-    // 4. IPv6 host (displacing relay and loopback)
+    // 2. mDNS UUID host (fills the remaining slot ahead of IPv6 host)
+    // 3. IPv4 srflx (reserved slot)
+    // 4. IPv4 relay (reserved slot, preventing starvation by extra host candidates)
     assert_eq!(compact.candidates.len(), MAX_COMPACT_CANDIDATES);
     assert_eq!(
         compact.candidates[0],
@@ -94,8 +95,11 @@ fn chrome_offer_sdp_filters_prioritizes_compresses_and_reconstructs_idempotently
         CompactAddress::V4([203, 0, 113, 10])
     );
     assert_eq!(compact.candidates[2].cand_type, 1); // srflx
-    assert_eq!(compact.candidates[3].address.to_sdp_host(), "2001:db8::42");
-    assert_eq!(compact.candidates[3].cand_type, 0);
+    assert_eq!(
+        compact.candidates[3].address,
+        CompactAddress::V4([198, 51, 100, 5])
+    );
+    assert_eq!(compact.candidates[3].cand_type, 2); // relay
 
     // Encode to QR string and verify Base45 + QR size budget (< 600 chars)
     let qr = encode_compact_sdp(&compact, CompactSdpKind::Offer).expect("encode QR");
@@ -345,4 +349,122 @@ a=setup:passive\r\n";
     assert_eq!(kind, CompactSdpKind::Answer);
     assert!(sdp.contains("a=setup:passive\r\n"));
     assert!(sdp.contains("a=end-of-candidates\r\n"));
+}
+
+#[test]
+fn multi_homed_private_hosts_do_not_starve_srflx_or_relay() {
+    let sdp = "\
+v=0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=ice-ufrag:mh01\r\n\
+a=ice-pwd:multiHomedStrongIcePassword123\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:10:20:30:40:50:60:70:80:90:A0:B0:C0:D0:E0:F0:01\r\n\
+a=setup:actpass\r\n\
+a=candidate:1 1 udp 2122260223 192.168.1.10 50001 typ host\r\n\
+a=candidate:2 1 udp 2122259967 172.17.0.1 50002 typ host\r\n\
+a=candidate:3 1 udp 2122259711 172.18.0.1 50003 typ host\r\n\
+a=candidate:4 1 udp 2122259455 10.0.0.5 50004 typ host\r\n\
+a=candidate:5 1 udp 2122259199 10.8.0.2 50005 typ host\r\n\
+a=candidate:6 1 udp 1686052607 203.0.113.42 54321 typ srflx raddr 192.168.1.10 rport 50001\r\n\
+a=candidate:7 1 udp 41885439 198.51.100.77 60000 typ relay raddr 203.0.113.42 rport 54321\r\n";
+
+    let compact = sdp_to_compact(sdp).expect("parse multi-homed SDP");
+    assert_eq!(compact.candidates.len(), MAX_COMPACT_CANDIDATES);
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .any(|c| c.cand_type == 0 && c.address == CompactAddress::V4([192, 168, 1, 10])),
+        "best host candidate must be retained"
+    );
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .any(|c| c.cand_type == 1 && c.address == CompactAddress::V4([203, 0, 113, 42])),
+        "srflx candidate must survive truncation"
+    );
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .any(|c| c.cand_type == 2 && c.address == CompactAddress::V4([198, 51, 100, 77])),
+        "relay candidate must survive truncation"
+    );
+
+    let qr = encode_compact_sdp(&compact, CompactSdpKind::Offer).expect("encode multi-homed QR");
+    assert!(
+        qr.len() <= MAX_QR_PAYLOAD_CHARS,
+        "QR payload must stay <= {MAX_QR_PAYLOAD_CHARS} chars, got {}",
+        qr.len()
+    );
+    let (kind, reparsed) = decompress_qr_to_sdp(&qr).expect("decompress multi-homed QR");
+    assert_eq!(kind, CompactSdpKind::Offer);
+    assert!(reparsed.contains("typ srflx raddr 0.0.0.0 rport 0\r\n"));
+    assert!(reparsed.contains("typ relay raddr 0.0.0.0 rport 0\r\n"));
+}
+
+#[test]
+fn oversized_base45_payload_is_rejected_before_decode() {
+    // Even with invalid Base45 characters ('~'), the pre-decode length check must fire first
+    // and return PayloadTooLarge rather than Base45Decode.
+    let huge_invalid_base45 = format!("{OFFER_PREFIX}{}", "~".repeat(10_000));
+    assert_eq!(
+        decode_compact_sdp(&huge_invalid_base45),
+        Err(SdpCodecError::PayloadTooLarge { max_bytes: 4_096 })
+    );
+}
+
+#[test]
+fn multi_homed_loopback_does_not_displace_non_loopback_candidates() {
+    // Loopback host should not steal a reserved host slot when srflx/relay exist.
+    let sdp = "\
+v=0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=ice-ufrag:lb01\r\n\
+a=ice-pwd:loopbackStrongIcePassword1234\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:10:20:30:40:50:60:70:80:90:A0:B0:C0:D0:E0:F0:01\r\n\
+a=setup:actpass\r\n\
+a=candidate:1 1 udp 100 127.0.0.1 50001 typ host\r\n\
+a=candidate:2 1 udp 1686052607 203.0.113.1 54321 typ srflx raddr 0.0.0.0 rport 0\r\n\
+a=candidate:3 1 udp 1686052600 203.0.113.2 54322 typ srflx raddr 0.0.0.0 rport 0\r\n\
+a=candidate:4 1 udp 41885439 198.51.100.1 60000 typ relay raddr 0.0.0.0 rport 0\r\n\
+a=candidate:5 1 udp 41885430 198.51.100.2 60001 typ relay raddr 0.0.0.0 rport 0\r\n";
+
+    let compact = sdp_to_compact(sdp).expect("parse loopback + NAT SDP");
+    assert_eq!(compact.candidates.len(), MAX_COMPACT_CANDIDATES);
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .all(|c| c.address != CompactAddress::V4([127, 0, 0, 1])),
+        "loopback should not displace srflx/relay candidates"
+    );
+}
+
+#[test]
+fn ipv4_mapped_loopback_does_not_displace_non_loopback_candidates() {
+    let mapped_loopback: std::net::Ipv6Addr = "::ffff:127.0.0.1".parse().expect("ipv6");
+    let sdp = "\
+v=0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=ice-ufrag:ml01\r\n\
+a=ice-pwd:mappedLoopbackStrongIcePassword1\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:10:20:30:40:50:60:70:80:90:A0:B0:C0:D0:E0:F0:01\r\n\
+a=setup:actpass\r\n\
+a=candidate:1 1 udp 2122260223 ::ffff:127.0.0.1 50001 typ host\r\n\
+a=candidate:2 1 udp 1686052607 203.0.113.1 54321 typ srflx raddr 0.0.0.0 rport 0\r\n\
+a=candidate:3 1 udp 1686052600 203.0.113.2 54322 typ srflx raddr 0.0.0.0 rport 0\r\n\
+a=candidate:4 1 udp 41885439 198.51.100.1 60000 typ relay raddr 0.0.0.0 rport 0\r\n\
+a=candidate:5 1 udp 41885430 198.51.100.2 60001 typ relay raddr 0.0.0.0 rport 0\r\n";
+
+    let compact = sdp_to_compact(sdp).expect("parse mapped loopback SDP");
+    assert_eq!(compact.candidates.len(), MAX_COMPACT_CANDIDATES);
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .all(|c| c.address != CompactAddress::V6(mapped_loopback.octets())),
+        "IPv4-mapped loopback should not displace srflx/relay candidates"
+    );
 }

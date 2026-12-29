@@ -17,6 +17,7 @@ import {
   formatDelayMs,
   mergeSavedMixerState,
   mergeSavedPeers,
+  mountSafeQrSvg,
   renderPeerRosterSafe,
   sanitizeRoomText,
   vuSegmentState,
@@ -80,6 +81,7 @@ export class JamTabController {
   private _callbacks: JamTabCallbacks;
   private _unsubscribe: (() => void) | null = null;
   private _scanner: BrowserQrScanner | null = null;
+  private _scannerGen = 0;
   private _mixerMeterRaf: number | null = null;
   private _localMixerAttached = false;
   private _mixerContextAttached = false;
@@ -685,29 +687,40 @@ export class JamTabController {
 
   private async _startScanner(): Promise<void> {
     if (!this._qrVideo) return;
+    this._stopScanner();
+    const gen = ++this._scannerGen;
     this.showError(null);
     this._qrVideo.hidden = false;
     if (this._scanBtn) this._scanBtn.hidden = true;
     if (this._stopScanBtn) this._stopScanBtn.hidden = false;
 
-    this._scanner = new BrowserQrScanner();
+    const scanner = new BrowserQrScanner();
+    this._scanner = scanner;
     try {
-      await this._scanner.start(
+      await scanner.start(
         this._qrVideo,
         (text) => {
+          if (this._scannerGen !== gen) return;
           if (this._payloadIn) this._payloadIn.value = text;
           this._stopScanner();
           this._submitIncomingPayload();
         },
-        (msg) => this.showError(msg),
+        (msg) => {
+          if (this._scannerGen === gen) {
+            this.showError(msg);
+          }
+        },
       );
     } catch (err) {
-      this._stopScanner();
-      this.showError(`QR camera scan failed: ${String(err)}`);
+      if (this._scannerGen === gen) {
+        this._stopScanner();
+        this.showError(`QR camera scan failed: ${String(err)}`);
+      }
     }
   }
 
   private _stopScanner(): void {
+    this._scannerGen += 1;
     if (this._scanner) {
       this._scanner.stop(this._qrVideo);
       this._scanner = null;
@@ -798,15 +811,7 @@ export class JamTabController {
         if (activePayload.payload !== this._lastQrPayload) {
           this._lastQrPayload = activePayload.payload;
           this._payloadOut.value = activePayload.payload;
-          if (activePayload.qrSvg.trimStart().startsWith('<svg')) {
-            const parsed = new DOMParser().parseFromString(activePayload.qrSvg, 'image/svg+xml');
-            const svgNode = parsed.documentElement;
-            if (svgNode && svgNode.tagName.toLowerCase() === 'svg') {
-              this._qrBox.replaceChildren(document.importNode(svgNode, true));
-            }
-          } else {
-            this._qrBox.replaceChildren();
-          }
+          mountSafeQrSvg(this._qrBox, activePayload.qrSvg);
         }
       } else {
         this._lastQrPayload = '';

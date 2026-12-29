@@ -56,6 +56,7 @@ let lastTriggeredTotalStep = -1;
 let activeStepIndex = -1;
 let qrStream = null;
 let qrScanRaf = null;
+let qrScanGeneration = 0;
 let displayNameDebounceTimer = null;
 let lastSentProfileSignature = null;
 const incomingParamRequests = new Set();
@@ -133,19 +134,104 @@ function showError(message) {
   appendLog(`ERROR: ${message}`, 'error');
 }
 
+const ALLOWED_QR_SVG_TAGS = new Set(['svg', 'path', 'rect', 'g', 'title', 'desc']);
+const ALLOWED_QR_SVG_ATTRS = new Map([
+  ['viewbox', 'viewBox'],
+  ['width', 'width'],
+  ['height', 'height'],
+  ['xmlns', 'xmlns'],
+  ['fill', 'fill'],
+  ['stroke', 'stroke'],
+  ['stroke-width', 'stroke-width'],
+  ['d', 'd'],
+  ['x', 'x'],
+  ['y', 'y'],
+  ['rx', 'rx'],
+  ['ry', 'ry'],
+  ['transform', 'transform'],
+  ['shape-rendering', 'shape-rendering'],
+  ['aria-label', 'aria-label'],
+  ['role', 'role'],
+]);
+const STRIP_CTRL_WS_RE = /[\u0000-\u0020\u007f]+/g;
+const UNSAFE_SVG_VALUE_RE = /(?:javascript|vbscript|data):/i;
+const SVG_URL_FUNC_RE = /url\(/i;
+const XML_PROLOG_RE = /^(?:<\?xml[\s\S]*?\?>\s*)*/i;
+const MAX_SVG_DEPTH = 32;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function sanitizeQrSvgNode(sourceNode, targetDoc = document) {
+  if (!sourceNode || sourceNode.nodeType !== 1) return null;
+  const rootTag = (sourceNode.localName || sourceNode.tagName || '').toLowerCase();
+  if (rootTag !== 'svg') return null;
+
+  const cloneAllowed = (node, depth) => {
+    if (depth > MAX_SVG_DEPTH || node.nodeType !== 1) return null;
+    const tag = (node.localName || node.tagName || '').toLowerCase();
+    if (!ALLOWED_QR_SVG_TAGS.has(tag)) return null;
+    const el =
+      typeof targetDoc.createElementNS === 'function'
+        ? targetDoc.createElementNS(SVG_NS, tag)
+        : targetDoc.createElement(tag);
+    const attrs = node.attributes;
+    if (attrs) {
+      for (let i = 0; i < attrs.length; i += 1) {
+        const attr = attrs[i];
+        const lowerName = attr.name.toLowerCase();
+        const canonicalName = ALLOWED_QR_SVG_ATTRS.get(lowerName);
+        if (!canonicalName) continue;
+        const value = String(attr.value ?? '');
+        if (lowerName === 'xmlns' && value.trim() !== SVG_NS) continue;
+        const normalizedValue = value.replace(STRIP_CTRL_WS_RE, '');
+        if (UNSAFE_SVG_VALUE_RE.test(normalizedValue)) continue;
+        if (
+          (lowerName === 'fill' || lowerName === 'stroke') &&
+          SVG_URL_FUNC_RE.test(normalizedValue)
+        ) {
+          continue;
+        }
+        el.setAttribute(canonicalName, value);
+      }
+    }
+    const children = node.childNodes;
+    if (children) {
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child.nodeType === 1) {
+          const safeChild = cloneAllowed(child, depth + 1);
+          if (safeChild) el.appendChild(safeChild);
+        } else if (child.nodeType === 3 && (tag === 'title' || tag === 'desc')) {
+          el.appendChild(targetDoc.createTextNode(child.textContent ?? ''));
+        }
+      }
+    }
+    return el;
+  };
+
+  return cloneAllowed(sourceNode, 0);
+}
+
 function mountQrSvg(container, svgMarkup) {
   container.replaceChildren();
-  if (!svgMarkup || !svgMarkup.trimStart().startsWith('<svg')) {
+  if (!svgMarkup) {
+    return;
+  }
+  const stripped = svgMarkup.trimStart().replace(XML_PROLOG_RE, '').trimStart();
+  if (!stripped || !/^<svg(?=[\s/>])/i.test(stripped)) {
     return;
   }
   const parsed = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml');
-  const svgNode = parsed.documentElement;
-  if (svgNode && svgNode.tagName.toLowerCase() === 'svg') {
-    container.appendChild(document.importNode(svgNode, true));
+  if (typeof parsed.querySelector === 'function' && parsed.querySelector('parsererror')) {
+    return;
+  }
+  const safeSvg = sanitizeQrSvgNode(parsed.documentElement, document);
+  if (safeSvg) {
+    container.appendChild(safeSvg);
   }
 }
 
 function stopQrScanner() {
+  qrScanGeneration += 1;
   if (qrScanRaf !== null) {
     cancelAnimationFrame(qrScanRaf);
     qrScanRaf = null;
@@ -160,32 +246,92 @@ function stopQrScanner() {
   qrVideo.hidden = true;
 }
 
+function createDemoRqrrDecoder() {
+  if (typeof wasmModule?.decodeQrRgba !== 'function' || typeof document === 'undefined') {
+    return null;
+  }
+  let canvas = null;
+  let ctx = null;
+  const maxDim = 640;
+  return (video) => {
+    const rawW = Number(video.videoWidth || 0);
+    const rawH = Number(video.videoHeight || 0);
+    if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+      return null;
+    }
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      ctx = canvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!canvas || !ctx) return null;
+    const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
+    const width = Math.max(1, Math.round(rawW * scale));
+    const height = Math.max(1, Math.round(rawH * scale));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    ctx.drawImage(video, 0, 0, width, height);
+    const img = ctx.getImageData(0, 0, width, height);
+    const rgba = img.data instanceof Uint8Array
+      ? img.data
+      : new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
+    return wasmModule.decodeQrRgba(rgba, width, height) || null;
+  };
+}
+
 async function startQrScanner(onDecoded) {
   stopQrScanner();
-  if (!navigator.mediaDevices?.getUserMedia || typeof globalThis.BarcodeDetector === 'undefined') {
+  const gen = ++qrScanGeneration;
+  const hasBarcodeDetector = typeof globalThis.BarcodeDetector !== 'undefined';
+  const fallbackDecode = !hasBarcodeDetector ? createDemoRqrrDecoder() : null;
+  if (!navigator.mediaDevices?.getUserMedia || (!hasBarcodeDetector && !fallbackDecode)) {
     showError(
-      'Camera BarcodeDetector QR scanning is unavailable in this browser. Paste the JC1:/JA1: text payload instead.',
+      'Camera QR scanning is unavailable in this browser (no BarcodeDetector or WASM rqrr decoder loaded). Paste the JC1:/JA1: text payload instead.',
     );
     return;
   }
   try {
-    const detector = new globalThis.BarcodeDetector({ formats: ['qr_code'] });
-    qrStream = await navigator.mediaDevices.getUserMedia({
+    const detector = hasBarcodeDetector
+      ? new globalThis.BarcodeDetector({ formats: ['qr_code'] })
+      : null;
+    const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: 'environment' },
       audio: false,
     });
-    qrVideo.srcObject = qrStream;
+    if (qrScanGeneration !== gen) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      return;
+    }
+    qrStream = stream;
+    qrVideo.srcObject = stream;
     qrVideo.playsInline = true;
     qrVideo.hidden = false;
     await qrVideo.play();
+    if (qrScanGeneration !== gen) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      return;
+    }
 
-    const tick = async () => {
-      if (!qrStream) return;
+    let lastFallbackMs = 0;
+    const tick = async (nowMs = performance.now()) => {
+      if (!qrStream || qrScanGeneration !== gen) return;
       try {
         if (qrVideo.readyState >= 2) {
-          const codes = await detector.detect(qrVideo);
-          const raw = codes.find((c) => c.rawValue)?.rawValue;
-          if (raw) {
+          let raw = null;
+          if (detector) {
+            const codes = await detector.detect(qrVideo);
+            if (!qrStream || qrScanGeneration !== gen) return;
+            raw = codes.find((c) => c.rawValue)?.rawValue ?? null;
+          } else if (fallbackDecode && nowMs - lastFallbackMs >= 100) {
+            lastFallbackMs = nowMs;
+            raw = fallbackDecode(qrVideo);
+          }
+          if (raw && qrStream && qrScanGeneration === gen) {
             stopQrScanner();
             onDecoded(raw);
             return;
@@ -194,14 +340,18 @@ async function startQrScanner(onDecoded) {
       } catch {
         // Ignore transient frame decode errors.
       }
-      qrScanRaf = requestAnimationFrame(() => {
-        void tick();
-      });
+      if (qrStream && qrScanGeneration === gen) {
+        qrScanRaf = requestAnimationFrame(() => {
+          void tick();
+        });
+      }
     };
     void tick();
   } catch {
-    stopQrScanner();
-    showError('Camera permission denied or unavailable. Paste the JC1:/JA1: text payload instead.');
+    if (qrScanGeneration === gen) {
+      stopQrScanner();
+      showError('Camera permission denied or unavailable. Paste the JC1:/JA1: text payload instead.');
+    }
   }
 }
 
@@ -751,35 +901,46 @@ function updateControlsUI() {
   bpmReadout.textContent = `${transport.bpm.toFixed(1)} BPM`;
 }
 
+const stepButtonCache = [];
+
 function renderStepsGrid() {
   if (currentProfile().mode !== 'instrument') {
+    stepButtonCache.length = 0;
     stepsGrid.replaceChildren();
     return;
   }
-  const buttons = [];
+  if (stepButtonCache.length !== PATTERN_STEPS) {
+    stepButtonCache.length = 0;
+    const buttons = [];
+    for (let i = 0; i < PATTERN_STEPS; i += 1) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'step-btn';
+
+      const num = document.createElement('span');
+      num.textContent = String(i + 1).padStart(2, '0');
+      const note = document.createElement('span');
+
+      btn.appendChild(num);
+      btn.appendChild(note);
+      btn.addEventListener('click', () => {
+        synth.ensureContext();
+        steps[i].active = !steps[i].active;
+        renderStepsGrid();
+      });
+      stepButtonCache.push({ btn, note });
+      buttons.push(btn);
+    }
+    stepsGrid.replaceChildren(...buttons);
+  }
   for (let i = 0; i < PATTERN_STEPS; i += 1) {
     const step = steps[i] ?? { active: false, note: 60, velocity: 100 };
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'step-btn';
-    if (step.active) btn.classList.add('active');
-    if (i === activeStepIndex) btn.classList.add('playhead');
-
-    const num = document.createElement('span');
-    num.textContent = String(i + 1).padStart(2, '0');
-    const note = document.createElement('span');
-    note.textContent = appProfileKey === 'jam909' ? drumShortName(step.note) : midiNoteName(step.note);
-
-    btn.appendChild(num);
-    btn.appendChild(note);
-    btn.addEventListener('click', () => {
-      synth.ensureContext();
-      steps[i].active = !steps[i].active;
-      renderStepsGrid();
-    });
-    buttons.push(btn);
+    const cached = stepButtonCache[i];
+    cached.btn.classList.toggle('active', Boolean(step.active));
+    cached.btn.classList.toggle('playhead', i === activeStepIndex);
+    cached.note.textContent =
+      appProfileKey === 'jam909' ? drumShortName(step.note) : midiNoteName(step.note);
   }
-  stepsGrid.replaceChildren(...buttons);
 }
 
 function drumShortName(note) {
@@ -2140,8 +2301,10 @@ $('create-invite-btn').addEventListener('click', async () => {
 $('copy-invite-btn').addEventListener('click', () => {
   const val = $('host-invite-out').value;
   if (val && navigator.clipboard?.writeText) {
-    void navigator.clipboard.writeText(val);
-    appendLog('Copied JC1: invite payload to clipboard');
+    void navigator.clipboard
+      .writeText(val)
+      .then(() => appendLog('Copied JC1: invite payload to clipboard'))
+      .catch((err) => showError(`Clipboard copy failed: ${String(err)}`));
   }
 });
 
@@ -2191,8 +2354,10 @@ $('accept-invite-btn').addEventListener('click', async () => {
 $('copy-answer-btn').addEventListener('click', () => {
   const val = $('guest-answer-out').value;
   if (val && navigator.clipboard?.writeText) {
-    void navigator.clipboard.writeText(val);
-    appendLog('Copied JA1: answer payload to clipboard');
+    void navigator.clipboard
+      .writeText(val)
+      .then(() => appendLog('Copied JA1: answer payload to clipboard'))
+      .catch((err) => showError(`Clipboard copy failed: ${String(err)}`));
   }
 });
 
@@ -2239,6 +2404,40 @@ $('broadcast-pattern-btn').addEventListener('click', () => {
   }
 });
 
+let bgClockFallbackTimer = null;
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', () => {
+    if (bgClockFallbackTimer !== null) {
+      clearInterval(bgClockFallbackTimer);
+      bgClockFallbackTimer = null;
+    }
+    if (connector || role !== 'idle') {
+      disconnectSession();
+    }
+  });
+}
+
+function tickBackgroundClockFallback() {
+  if (typeof document === 'undefined' || !document.hidden || !connector) return;
+  if (currentProfile().mode !== 'instrument') return;
+  try {
+    const reading = connector.getClockReading(undefined);
+    if (!reading.isPlaying) return;
+    const pos = beatToTransportPosition(reading.beat, reading.quantum);
+    if (pos.totalStep !== lastTriggeredTotalStep) {
+      lastTriggeredTotalStep = pos.totalStep;
+      activeStepIndex = pos.stepIndex;
+      const step = steps[activeStepIndex];
+      if (step?.active) {
+        synth.triggerNote(appProfileKey, step.note, step.velocity, 0);
+      }
+    }
+  } catch {
+    // Ignore transient reads during disconnect.
+  }
+}
+
 async function boot() {
   masterVuSegments = createVuSegments(mixerMasterVu);
   renderStepsGrid();
@@ -2272,6 +2471,9 @@ async function boot() {
     );
   }
 
+  if (bgClockFallbackTimer === null) {
+    bgClockFallbackTimer = setInterval(tickBackgroundClockFallback, 25);
+  }
   requestAnimationFrame(clockLoop);
 }
 

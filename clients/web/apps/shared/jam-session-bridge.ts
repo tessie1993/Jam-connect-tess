@@ -233,6 +233,7 @@ export class JamSessionBridge {
   private _offlineBpm: number;
   private _activeAudioStreamTarget: number | null = null;
   private _pendingAudioStreamTarget: number | null = null;
+  private _audioStreamSeq = 0;
   private _prevRole: ModalViewState['role'] = 'idle';
   private _getAudioNowSec: () => number;
   private _getNowPerfMs: () => number;
@@ -418,11 +419,25 @@ export class JamSessionBridge {
     return this.permissions.canSendPattern;
   }
 
+  private _pageHideHandler: (() => void) | null = null;
+
   /** Starts the lookahead scheduler loop and mirrors the initial BPM. */
   start(): void {
     this._mirrorBpm(this._offlineBpm);
     this._callbacks.onPermissionsChanged?.(this.permissions);
     this.scheduler.start();
+    if (
+      !this._pageHideHandler &&
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      this._pageHideHandler = () => {
+        if (this.isConnected) {
+          this.disconnectSession();
+        }
+      };
+      window.addEventListener('pagehide', this._pageHideHandler);
+    }
   }
 
   async startHostSession(displayName: string): Promise<void> {
@@ -604,6 +619,14 @@ export class JamSessionBridge {
   }
 
   dispose(): void {
+    if (
+      this._pageHideHandler &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('pagehide', this._pageHideHandler);
+    }
+    this._pageHideHandler = null;
     this.scheduler.stop();
     this._stopOutboundAudioStream();
     this._callbacks.getMasterAudioTap()?.setLocalSpeakerMuted(false);
@@ -695,6 +718,18 @@ export class JamSessionBridge {
     void this._syncOutboundAudioStream(state.audioRouting);
   }
 
+  private _canStreamToTarget(target: number): boolean {
+    const state = this.controller.getState();
+    return (
+      Boolean(this._connector) &&
+      state.role !== 'idle' &&
+      state.audioRouting.enabled &&
+      state.audioRouting.mixerPeerId === target &&
+      state.assignedPeerId !== target &&
+      (state.role === 'host' || (state.localPermissions & Permissions.CAN_STREAM_AUDIO) !== 0)
+    );
+  }
+
   private async _syncOutboundAudioStream(routing: AudioRoutingState): Promise<void> {
     const state = this.controller.getState();
     const canStream =
@@ -723,28 +758,49 @@ export class JamSessionBridge {
     }
 
     const stream = tap?.getAudioStream();
-    if (!stream || !this._connector) return;
+    const connector = this._connector;
+    if (!stream || !connector) return;
 
+    const seq = ++this._audioStreamSeq;
     this._pendingAudioStreamTarget = target;
     try {
-      await this._connector.startAudioStream(stream, target);
-      if (this._pendingAudioStreamTarget === target) {
+      await connector.startAudioStream(stream, target);
+      if (
+        this._audioStreamSeq === seq &&
+        this._connector === connector &&
+        this._canStreamToTarget(target)
+      ) {
         this._activeAudioStreamTarget = target;
         tap?.setLocalSpeakerMuted(true);
+      } else {
+        const targetStillOwned =
+          this._connector === connector &&
+          (this._pendingAudioStreamTarget === target || this._activeAudioStreamTarget === target);
+        if (!targetStillOwned) {
+          try {
+            connector.stopAudioStream(target);
+          } catch {
+            // Ignore teardown errors for superseded/disconnected stream.
+          }
+        }
       }
     } catch (err) {
-      this.jamTab.showError(`Audio stream notice: ${String(err)}`);
+      if (this._audioStreamSeq === seq && this._connector === connector) {
+        this.jamTab.showError(`Audio stream notice: ${String(err)}`);
+      }
     } finally {
-      if (this._pendingAudioStreamTarget === target) {
+      if (this._audioStreamSeq === seq) {
         this._pendingAudioStreamTarget = null;
       }
     }
   }
 
   private _stopOutboundAudioStream(): void {
-    if (this._activeAudioStreamTarget !== null) {
+    this._audioStreamSeq += 1;
+    const target = this._activeAudioStreamTarget;
+    if (target !== null) {
       try {
-        this._connector?.stopAudioStream(this._activeAudioStreamTarget);
+        this._connector?.stopAudioStream(target);
       } catch {
         // Ignore teardown errors.
       }

@@ -24,6 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Default maximum packets per second accepted from a single Guest before rate limiting.
 pub const DEFAULT_MAX_MESSAGES_PER_SEC: u32 = 500;
+/// Maximum number of concurrent peer sessions (authenticated + handshaking) tracked by [`HostCore`].
+pub const MAX_PEERS: usize = 32;
+/// Maximum number of `AudioSignalKind::Offer` messages accepted per Guest per second.
+pub const MAX_AUDIO_OFFERS_PER_SEC: u32 = 4;
 const MAX_DISPLAY_STR_LEN: usize = 64;
 const MAX_SUPPORTED_CC_LEN: usize = 128;
 const ONE_SECOND_US: u64 = 1_000_000;
@@ -140,6 +144,8 @@ struct PeerSession {
     last_seen_us: u64,
     rate_window_start_us: u64,
     rate_window_count: u32,
+    audio_offer_window_start_us: u64,
+    audio_offer_window_count: u32,
 }
 
 /// Authoritative Sans-IO Host state machine.
@@ -272,6 +278,17 @@ impl HostCore {
         if peer_id == HOST_PEER_ID {
             return;
         }
+        if !self.peers.contains_key(&peer_id) && self.peers.len() >= MAX_PEERS {
+            out.push(CoreOutput::ClosePeer { peer_id });
+            out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                peer_id,
+                error: ProtocolError {
+                    code: ErrorCode::RateLimited,
+                    detail: format!("maximum peer limit ({MAX_PEERS}) reached"),
+                },
+            }));
+            return;
+        }
         self.peers.insert(
             peer_id,
             PeerSession {
@@ -280,6 +297,8 @@ impl HostCore {
                 last_seen_us: now_us,
                 rate_window_start_us: now_us,
                 rate_window_count: 0,
+                audio_offer_window_start_us: now_us,
+                audio_offer_window_count: 0,
             },
         );
         self.schedule_next_liveness_wakeup(out);
@@ -314,7 +333,6 @@ impl HostCore {
         let Some(session) = self.peers.get_mut(&peer_id) else {
             return;
         };
-        session.last_seen_us = now_us;
 
         // Per-guest rate limiting
         if self.config.max_messages_per_second > 0 {
@@ -413,6 +431,24 @@ impl HostCore {
             return;
         }
 
+        // Refresh liveness only after frame size, CBOR decode, version, rate limit,
+        // channel affinity, and session authentication checks succeed.
+        match &envelope.message {
+            WireMessage::PeerHello(_)
+            | WireMessage::Welcome(_)
+            | WireMessage::RosterUpdate(_)
+            | WireMessage::TransportState(_)
+            | WireMessage::PermissionsUpdate(_)
+            | WireMessage::AudioRoutingUpdate(_)
+            | WireMessage::KickPeer(_)
+            | WireMessage::SyncPong(_) => {}
+            _ => {
+                if let Some(session) = self.peers.get_mut(&sender) {
+                    session.last_seen_us = now_us;
+                }
+            }
+        }
+
         match envelope.message {
             WireMessage::PeerHello(_) => {
                 self.send_error(
@@ -445,7 +481,7 @@ impl HostCore {
                 self.handle_pattern_change(sender, pattern, out);
             }
             WireMessage::AudioSignal(audio_signal) => {
-                self.handle_audio_signal(sender, audio_signal, out);
+                self.handle_audio_signal(sender, audio_signal, now_us, out);
             }
             WireMessage::ParamControl(control) => {
                 self.handle_param_control(sender, control, out);
@@ -494,6 +530,7 @@ impl HostCore {
 
         if let Some(session) = self.peers.get_mut(&peer_id) {
             session.authenticated = true;
+            session.last_seen_us = now_us;
             session.info = Some(info.clone());
         }
 
@@ -909,7 +946,7 @@ impl HostCore {
                 self.set_audio_routing(enabled, mixer_peer_id, out);
             }
             LocalCommand::SendAudioSignal(signal) => {
-                self.handle_audio_signal(HOST_PEER_ID, signal, out);
+                self.handle_audio_signal(HOST_PEER_ID, signal, now_us, out);
             }
             LocalCommand::RequestParamControl { target } => {
                 self.handle_param_control(
@@ -1064,6 +1101,7 @@ impl HostCore {
         &mut self,
         sender: PeerId,
         audio_signal: AudioSignal,
+        now_us: u64,
         out: &mut Vec<CoreOutput>,
     ) {
         if audio_signal_exceeds_limit(&audio_signal.signal) {
@@ -1139,6 +1177,27 @@ impl HostCore {
                         out,
                     );
                     return;
+                }
+                if sender != HOST_PEER_ID
+                    && let Some(session) = self.peers.get_mut(&sender)
+                {
+                    if now_us.saturating_sub(session.audio_offer_window_start_us) >= ONE_SECOND_US {
+                        session.audio_offer_window_start_us = now_us;
+                        session.audio_offer_window_count = 0;
+                    }
+                    session.audio_offer_window_count =
+                        session.audio_offer_window_count.saturating_add(1);
+                    if session.audio_offer_window_count > MAX_AUDIO_OFFERS_PER_SEC {
+                        if session.audio_offer_window_count == MAX_AUDIO_OFFERS_PER_SEC + 1 {
+                            self.send_error(
+                                sender,
+                                ErrorCode::RateLimited,
+                                "audio offer rate limit exceeded",
+                                out,
+                            );
+                        }
+                        return;
+                    }
                 }
                 self.active_audio_senders.insert(sender);
             }
@@ -2737,5 +2796,269 @@ mod tests {
                 .count()
                 == 2
         );
+    }
+
+    #[test]
+    fn max_peers_cap_rejects_excess_connections() {
+        let mut host = HostCore::new(
+            HostConfig::new(PeerConfig::new("Host", "jam303", "1.0.0")),
+            0,
+        )
+        .expect("host init");
+
+        for peer_id in 1..=(MAX_PEERS as PeerId) {
+            let out = host.handle_input(CoreInput::PeerConnected {
+                peer_id,
+                now_us: 100,
+            });
+            assert!(
+                out.iter()
+                    .all(|o| !matches!(o, CoreOutput::ClosePeer { .. })),
+                "peer {peer_id} within MAX_PEERS should be accepted"
+            );
+        }
+        assert_eq!(host.peers.len(), MAX_PEERS);
+
+        // Next distinct peer exceeds MAX_PEERS and must be closed immediately.
+        let excess_id = (MAX_PEERS as PeerId) + 1;
+        let out = host.handle_input(CoreInput::PeerConnected {
+            peer_id: excess_id,
+            now_us: 200,
+        });
+        assert_eq!(host.peers.len(), MAX_PEERS);
+        assert!(out.contains(&CoreOutput::ClosePeer { peer_id: excess_id }));
+        assert!(out.iter().any(|o| matches!(
+            o,
+            CoreOutput::AppEvent(AppEvent::ProtocolError {
+                peer_id,
+                error,
+            }) if *peer_id == excess_id && error.code == ErrorCode::RateLimited
+        )));
+
+        // Disconnecting one peer frees a slot for a new peer.
+        let _ = host.handle_input(CoreInput::PeerDisconnected {
+            peer_id: 1,
+            now_us: 300,
+        });
+        let out_after_free = host.handle_input(CoreInput::PeerConnected {
+            peer_id: excess_id,
+            now_us: 400,
+        });
+        assert!(
+            out_after_free
+                .iter()
+                .all(|o| !matches!(o, CoreOutput::ClosePeer { .. }))
+        );
+        assert!(host.peers.contains_key(&excess_id));
+    }
+
+    #[test]
+    fn unauthenticated_and_invalid_packets_do_not_refresh_last_seen_us() {
+        let mut host = HostCore::new(
+            HostConfig::new(PeerConfig::new("Host", "jam303", "1.0.0")),
+            0,
+        )
+        .expect("host init");
+
+        let peer_id = 7;
+        let _ = host.handle_input(CoreInput::PeerConnected {
+            peer_id,
+            now_us: 1_000,
+        });
+
+        // 1. Corrupt CBOR before auth
+        let _ = host.handle_input(CoreInput::PacketReceived {
+            peer_id,
+            channel: ChannelKind::Reliable,
+            now_us: 2_000_000,
+            bytes: vec![0xFF, 0xFE, 0x00],
+        });
+        // 2. Oversized reliable frame before auth
+        let _ = host.handle_input(CoreInput::PacketReceived {
+            peer_id,
+            channel: ChannelKind::Reliable,
+            now_us: 3_000_000,
+            bytes: vec![0u8; MAX_RELIABLE_MESSAGE_BYTES + 1],
+        });
+        // 3. Valid CBOR SyncPing before PeerHello
+        let pre_hello_ping = encode_envelope(&WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: peer_id,
+            message: WireMessage::SyncPing(SyncPing {
+                seq: 1,
+                t_client_send_us: 4_000_000,
+                last_rtt_us: 0,
+            }),
+        })
+        .expect("encode ping");
+        let _ = host.handle_input(CoreInput::PacketReceived {
+            peer_id,
+            channel: ChannelKind::Realtime,
+            now_us: 4_000_000,
+            bytes: pre_hello_ping.clone(),
+        });
+
+        // Wrong protocol version before auth
+        let bad_ver = encode_envelope(&WireEnvelope {
+            version: PROTOCOL_VERSION + 1,
+            sender: peer_id,
+            message: WireMessage::Goodbye,
+        })
+        .expect("encode bad version");
+        let _ = host.handle_input(CoreInput::PacketReceived {
+            peer_id,
+            channel: ChannelKind::Reliable,
+            now_us: 4_500_000,
+            bytes: bad_ver,
+        });
+
+        // Must still be stuck at initial connect timestamp (1_000 us).
+        assert_eq!(
+            host.peers.get(&peer_id).map(|s| s.last_seen_us),
+            Some(1_000)
+        );
+
+        // Liveness tick at 1_000 + LIVENESS_TIMEOUT_US must time out the unauthenticated peer.
+        let tick_out = host.handle_input(CoreInput::Tick {
+            now_us: 1_000 + LIVENESS_TIMEOUT_US,
+        });
+        assert!(tick_out.contains(&CoreOutput::ClosePeer { peer_id }));
+        assert!(!host.peers.contains_key(&peer_id));
+
+        // Now verify an authenticated peer's valid SyncPing refreshes last_seen_us,
+        // while a spoofed host-only message does not.
+        authenticate_guest(&mut host, 8, "ValidGuest", "jam909");
+        assert_eq!(host.peers.get(&8).map(|s| s.last_seen_us), Some(200));
+
+        let spoofed_kick = encode_envelope(&WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: 0,
+            message: WireMessage::KickPeer(KickPeer {
+                reason: "spoof".to_string(),
+            }),
+        })
+        .expect("encode kick");
+        let _ = host.handle_input(CoreInput::PacketReceived {
+            peer_id: 8,
+            channel: ChannelKind::Reliable,
+            now_us: 1_500_000,
+            bytes: spoofed_kick,
+        });
+        assert_eq!(host.peers.get(&8).map(|s| s.last_seen_us), Some(200));
+
+        let _ = host.handle_input(CoreInput::PacketReceived {
+            peer_id: 8,
+            channel: ChannelKind::Realtime,
+            now_us: 2_500_000,
+            bytes: pre_hello_ping,
+        });
+        assert_eq!(host.peers.get(&8).map(|s| s.last_seen_us), Some(2_500_000));
+    }
+
+    #[test]
+    fn audio_offer_flood_is_rate_limited_per_peer_and_recovers() {
+        let mut host = HostCore::new(
+            HostConfig::new(PeerConfig::new("HostMixer", "jam303", "1.0.0")),
+            0,
+        )
+        .expect("host init");
+
+        authenticate_guest(&mut host, 1, "Sender", "jam909");
+        let _ = host.handle_input(CoreInput::LocalCommand {
+            now_us: 300,
+            command: LocalCommand::SetPeerPermissions {
+                peer_id: 1,
+                permissions: Permissions::DEFAULT_GUEST | Permissions::CAN_STREAM_AUDIO,
+            },
+        });
+        let _ = host.handle_input(CoreInput::LocalCommand {
+            now_us: 400,
+            command: LocalCommand::SetAudioRouting {
+                enabled: true,
+                mixer_peer_id: Some(HOST_PEER_ID),
+            },
+        });
+
+        let make_offer = |n: u32| {
+            encode_envelope(&WireEnvelope {
+                version: PROTOCOL_VERSION,
+                sender: 1,
+                message: WireMessage::AudioSignal(AudioSignal {
+                    target: TargetPeer::Host,
+                    signal: AudioSignalKind::Offer {
+                        sdp: format!("v=0\r\no=- {n} 1 IN IP4 127.0.0.1\r\n"),
+                    },
+                }),
+            })
+            .expect("encode offer")
+        };
+
+        // First MAX_AUDIO_OFFERS_PER_SEC offers within 1s must be delivered.
+        // Note: authenticate_guest connects at 100 us, so starting at 1_000_100 us resets the window once at i = 0.
+        for i in 0..MAX_AUDIO_OFFERS_PER_SEC {
+            let out = host.handle_input(CoreInput::PacketReceived {
+                peer_id: 1,
+                channel: ChannelKind::Reliable,
+                now_us: 1_000_100 + u64::from(i) * 10_000,
+                bytes: make_offer(i),
+            });
+            assert!(out.iter().any(|o| matches!(
+                o,
+                CoreOutput::AppEvent(AppEvent::AudioSignalReceived {
+                    sender: 1,
+                    signal: AudioSignalKind::Offer { .. }
+                })
+            )));
+        }
+
+        // Next offer (limit + 1) returns RateLimited and is NOT delivered.
+        let out_limited = host.handle_input(CoreInput::PacketReceived {
+            peer_id: 1,
+            channel: ChannelKind::Reliable,
+            now_us: 1_100_100,
+            bytes: make_offer(99),
+        });
+        assert!(out_limited.iter().all(|o| !matches!(
+            o,
+            CoreOutput::AppEvent(AppEvent::AudioSignalReceived { .. })
+        )));
+        assert!(out_limited.iter().any(|o| match o {
+            CoreOutput::SendPacket {
+                peer_id: 1,
+                channel: ChannelKind::Reliable,
+                bytes,
+            } => decode_envelope(bytes).is_ok_and(|env| matches!(
+                env.message,
+                WireMessage::ProtocolError(ProtocolError {
+                    code: ErrorCode::RateLimited,
+                    ..
+                })
+            )),
+            _ => false,
+        }));
+
+        // Subsequent offer in the same window is dropped silently (no error amplification).
+        let out_silent = host.handle_input(CoreInput::PacketReceived {
+            peer_id: 1,
+            channel: ChannelKind::Reliable,
+            now_us: 1_200_100,
+            bytes: make_offer(100),
+        });
+        assert!(out_silent.is_empty());
+
+        // After 1 full second elapses, a legitimate renegotiation offer succeeds again.
+        let out_recovered = host.handle_input(CoreInput::PacketReceived {
+            peer_id: 1,
+            channel: ChannelKind::Reliable,
+            now_us: 2_000_101,
+            bytes: make_offer(101),
+        });
+        assert!(out_recovered.iter().any(|o| matches!(
+            o,
+            CoreOutput::AppEvent(AppEvent::AudioSignalReceived {
+                sender: 1,
+                signal: AudioSignalKind::Offer { .. }
+            })
+        )));
     }
 }

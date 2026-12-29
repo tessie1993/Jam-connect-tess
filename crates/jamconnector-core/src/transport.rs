@@ -8,6 +8,89 @@ use crate::protocol::{
     TransportState,
 };
 use core::future::Future;
+use serde::{Deserialize, Serialize};
+
+/// Canonical ICE server configuration supporting both STUN URLs and TURN credentials.
+///
+/// Deserializes from either a bare URL string (`"stun:..."`) or an object
+/// (`{ urls: string | string[], username?, credential? }`), preserving full backwards
+/// compatibility with legacy URL-only configurations while enabling TURN authentication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "IceServerConfigRepr")]
+pub struct IceServerConfig {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl IceServerConfig {
+    /// Create a STUN (or unauthenticated ICE) server entry from a single URL.
+    pub fn stun(url: impl Into<String>) -> Self {
+        Self {
+            urls: vec![url.into()],
+            username: None,
+            credential: None,
+        }
+    }
+
+    /// Create an authenticated TURN server entry with username and credential.
+    pub fn turn(
+        url: impl Into<String>,
+        username: impl Into<String>,
+        credential: impl Into<String>,
+    ) -> Self {
+        Self {
+            urls: vec![url.into()],
+            username: Some(username.into()),
+            credential: Some(credential.into()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IceServerUrlsRepr {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IceServerConfigRepr {
+    Url(String),
+    Object {
+        urls: IceServerUrlsRepr,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        credential: Option<String>,
+    },
+}
+
+impl From<IceServerConfigRepr> for IceServerConfig {
+    fn from(repr: IceServerConfigRepr) -> Self {
+        match repr {
+            IceServerConfigRepr::Url(url) => Self::stun(url),
+            IceServerConfigRepr::Object {
+                urls,
+                username,
+                credential,
+            } => {
+                let urls = match urls {
+                    IceServerUrlsRepr::Single(url) => vec![url],
+                    IceServerUrlsRepr::Multiple(list) => list,
+                };
+                Self {
+                    urls,
+                    username,
+                    credential,
+                }
+            }
+        }
+    }
+}
 
 /// Logical WebRTC DataChannel selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -207,4 +290,100 @@ pub trait WebRtcTransport {
 
     /// Close and clean up a peer connection.
     fn close(&mut self, peer_id: PeerId);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ice_server_config_constructors_and_cbor_round_trip() {
+        let stun = IceServerConfig::stun("stun:stun.l.google.com:19302");
+        assert_eq!(stun.urls, vec!["stun:stun.l.google.com:19302"]);
+        assert_eq!(stun.username, None);
+        assert_eq!(stun.credential, None);
+
+        let mut stun_buf = Vec::new();
+        ciborium::into_writer(&stun, &mut stun_buf).expect("encode stun");
+        let stun_decoded: IceServerConfig =
+            ciborium::from_reader(stun_buf.as_slice()).expect("decode stun");
+        assert_eq!(stun_decoded, stun);
+
+        let turn = IceServerConfig::turn("turn:turn.example.com:3478", "alice", "secret");
+        assert_eq!(turn.urls, vec!["turn:turn.example.com:3478"]);
+        assert_eq!(turn.username.as_deref(), Some("alice"));
+        assert_eq!(turn.credential.as_deref(), Some("secret"));
+
+        let mut turn_buf = Vec::new();
+        ciborium::into_writer(&turn, &mut turn_buf).expect("encode turn");
+        let turn_decoded: IceServerConfig =
+            ciborium::from_reader(turn_buf.as_slice()).expect("decode turn");
+        assert_eq!(turn_decoded, turn);
+    }
+
+    #[test]
+    fn ice_server_config_deserializes_legacy_string_single_url_and_array_objects() {
+        // Legacy bare URL string.
+        let mut legacy_buf = Vec::new();
+        ciborium::into_writer(&"stun:stun.example.com:3478", &mut legacy_buf)
+            .expect("encode legacy string");
+        let from_legacy: IceServerConfig =
+            ciborium::from_reader(legacy_buf.as_slice()).expect("decode legacy string");
+        assert_eq!(
+            from_legacy,
+            IceServerConfig::stun("stun:stun.example.com:3478")
+        );
+
+        // Object with single `urls` string.
+        let single_obj = ciborium::Value::Map(vec![(
+            ciborium::Value::Text("urls".to_string()),
+            ciborium::Value::Text("turns:relay.example.com:5349".to_string()),
+        )]);
+        let mut single_buf = Vec::new();
+        ciborium::into_writer(&single_obj, &mut single_buf).expect("encode single obj");
+        let from_single: IceServerConfig =
+            ciborium::from_reader(single_buf.as_slice()).expect("decode single obj");
+        assert_eq!(
+            from_single,
+            IceServerConfig::stun("turns:relay.example.com:5349")
+        );
+
+        // Object with array `urls`, `username`, `credential`, and forward-compat extra field.
+        let array_obj = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("urls".to_string()),
+                ciborium::Value::Array(vec![
+                    ciborium::Value::Text("turn:a.example.com:3478".to_string()),
+                    ciborium::Value::Text("turns:a.example.com:5349?transport=tcp".to_string()),
+                ]),
+            ),
+            (
+                ciborium::Value::Text("username".to_string()),
+                ciborium::Value::Text("1735689600:peer1".to_string()),
+            ),
+            (
+                ciborium::Value::Text("credential".to_string()),
+                ciborium::Value::Text("hmac-token".to_string()),
+            ),
+            (
+                ciborium::Value::Text("credentialType".to_string()),
+                ciborium::Value::Text("password".to_string()),
+            ),
+        ]);
+        let mut array_buf = Vec::new();
+        ciborium::into_writer(&array_obj, &mut array_buf).expect("encode array obj");
+        let from_array: IceServerConfig =
+            ciborium::from_reader(array_buf.as_slice()).expect("decode array obj");
+        assert_eq!(
+            from_array,
+            IceServerConfig {
+                urls: vec![
+                    "turn:a.example.com:3478".to_string(),
+                    "turns:a.example.com:5349?transport=tcp".to_string(),
+                ],
+                username: Some("1735689600:peer1".to_string()),
+                credential: Some("hmac-token".to_string()),
+            }
+        );
+    }
 }

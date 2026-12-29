@@ -65,6 +65,8 @@ export interface AudioContextLike {
   readonly state?: string;
   readonly destination: unknown;
   resume?(): Promise<void> | unknown;
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
   createGain(): GainNodeLike;
   createDelay?(maxDelayTime?: number): DelayNodeLike;
   createAnalyser(): AnalyserNodeLike;
@@ -119,6 +121,7 @@ export interface MixerChannelEntry {
   channelGain: GainNodeLike;
   analyser: AnalyserNodeLike;
   audioElement: AudioElementLike | null;
+  trackCleanup?: (() => void) | null;
   rmsNorm: number;
   peakNorm: number;
   peakHoldNorm: number;
@@ -171,8 +174,8 @@ interface MeterState {
 }
 
 interface AudioContextGlobals {
-  AudioContext?: new () => AudioContextLike;
-  webkitAudioContext?: new () => AudioContextLike;
+  AudioContext?: new (options?: { latencyHint?: string | number; sampleRate?: number }) => AudioContextLike;
+  webkitAudioContext?: new (options?: { latencyHint?: string | number; sampleRate?: number }) => AudioContextLike;
 }
 
 export function clampChannelDelayMs(delayMs: number): number {
@@ -336,7 +339,10 @@ export class AudioMixerEngine {
   masterMeter: MeterState;
   channels: Map<string, MixerChannelEntry>;
   sampleBuffer: Float32Array<ArrayBuffer> | null;
+  spectrumBuffer: Uint8Array<ArrayBuffer> | null;
   sinkContainer: SinkContainerLike | null;
+  private _ctxStateChangeHandler: (() => void) | null;
+  private _ctxStateListenerTarget: AudioContextLike | null;
 
   constructor(options: AudioMixerEngineOptions = {}) {
     this.ctx = options.audioContext ?? null;
@@ -355,7 +361,51 @@ export class AudioMixerEngine {
     };
     this.channels = new Map();
     this.sampleBuffer = null;
+    this.spectrumBuffer = null;
     this.sinkContainer = null;
+    this._ctxStateChangeHandler = null;
+    this._ctxStateListenerTarget = null;
+  }
+
+  private _resumeContextSafely(ctx: AudioContextLike): void {
+    if (typeof ctx.resume !== 'function') {
+      return;
+    }
+    try {
+      const result = ctx.resume() as { catch?: (cb: () => void) => unknown } | undefined;
+      if (result && typeof result.catch === 'function') {
+        result.catch(() => {});
+      }
+    } catch {
+      // Ignore synchronous resume errors (e.g. autoplay policy).
+    }
+  }
+
+  private _attachContextStateListener(ctx: AudioContextLike): void {
+    if (this._ctxStateListenerTarget === ctx || typeof ctx.addEventListener !== 'function') {
+      return;
+    }
+    this._detachContextStateListener();
+    const handler = () => {
+      if (ctx.state === 'interrupted') {
+        this._resumeContextSafely(ctx);
+      }
+    };
+    ctx.addEventListener('statechange', handler);
+    this._ctxStateChangeHandler = handler;
+    this._ctxStateListenerTarget = ctx;
+  }
+
+  private _detachContextStateListener(): void {
+    if (
+      this._ctxStateListenerTarget &&
+      this._ctxStateChangeHandler &&
+      typeof this._ctxStateListenerTarget.removeEventListener === 'function'
+    ) {
+      this._ctxStateListenerTarget.removeEventListener('statechange', this._ctxStateChangeHandler);
+    }
+    this._ctxStateChangeHandler = null;
+    this._ctxStateListenerTarget = null;
   }
 
   ensureContext(): AudioContextLike | null {
@@ -365,10 +415,15 @@ export class AudioMixerEngine {
       if (!AudioCtx) {
         return null;
       }
-      this.ctx = new AudioCtx();
+      try {
+        this.ctx = new AudioCtx({ latencyHint: 'interactive', sampleRate: 48000 });
+      } catch {
+        this.ctx = new AudioCtx();
+      }
     }
-    if (this.ctx.state === 'suspended' && typeof this.ctx.resume === 'function') {
-      void this.ctx.resume();
+    this._attachContextStateListener(this.ctx);
+    if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
+      this._resumeContextSafely(this.ctx);
     }
     if (!this.masterGain && typeof this.ctx.createGain === 'function') {
       this.masterGain = this.ctx.createGain();
@@ -424,6 +479,13 @@ export class AudioMixerEngine {
     stream: MediaStream,
     meta: MixerChannelMeta = {},
   ): MixerChannelEntry | null {
+    const tracks =
+      stream && typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : null;
+    if (tracks && tracks.length === 0) {
+      console.warn(`[AudioMixerEngine] Remote stream for peer #${peerId} has no audio tracks.`);
+      return null;
+    }
+
     const id = `peer:${peerId}`;
     this.removeChannel(id);
     const ctx = this.ensureContext();
@@ -450,6 +512,34 @@ export class AudioMixerEngine {
     channelGain.connect(analyser);
     analyser.connect(this.masterGain);
 
+    const trackDisposers: Array<() => void> = [];
+    if (tracks) {
+      for (const track of tracks) {
+        if (!track || typeof track.addEventListener !== 'function') {
+          continue;
+        }
+        const onEnded = () => {
+          console.warn(`[AudioMixerEngine] Audio track ended for peer #${peerId}.`);
+        };
+        const onMute = () => {
+          console.debug?.(`[AudioMixerEngine] Audio track muted for peer #${peerId}.`);
+        };
+        const onUnmute = () => {
+          console.debug?.(`[AudioMixerEngine] Audio track unmuted for peer #${peerId}.`);
+        };
+        track.addEventListener('ended', onEnded);
+        track.addEventListener('mute', onMute);
+        track.addEventListener('unmute', onUnmute);
+        if (typeof track.removeEventListener === 'function') {
+          trackDisposers.push(() => {
+            track.removeEventListener('ended', onEnded);
+            track.removeEventListener('mute', onMute);
+            track.removeEventListener('unmute', onUnmute);
+          });
+        }
+      }
+    }
+
     const entry: MixerChannelEntry = {
       id,
       peerId,
@@ -469,6 +559,14 @@ export class AudioMixerEngine {
       channelGain,
       analyser,
       audioElement,
+      trackCleanup:
+        trackDisposers.length > 0
+          ? () => {
+              for (const dispose of trackDisposers) {
+                dispose();
+              }
+            }
+          : null,
       rmsNorm: 0,
       peakNorm: 0,
       peakHoldNorm: 0,
@@ -575,6 +673,14 @@ export class AudioMixerEngine {
       entry.analyser?.disconnect?.();
     } catch {
       // Ignore already-disconnected graph edges.
+    }
+    if (entry.trackCleanup) {
+      try {
+        entry.trackCleanup();
+      } catch {
+        // Ignore track listener cleanup failures.
+      }
+      entry.trackCleanup = null;
     }
     if (entry.audioElement) {
       try {
@@ -775,12 +881,16 @@ export class AudioMixerEngine {
     if (!this.masterAnalyser || typeof this.masterAnalyser.getByteFrequencyData !== 'function') {
       return null;
     }
-    const bins = new Uint8Array(this.masterAnalyser.frequencyBinCount);
-    this.masterAnalyser.getByteFrequencyData(bins);
-    return bins;
+    const binCount = this.masterAnalyser.frequencyBinCount;
+    if (!this.spectrumBuffer || this.spectrumBuffer.length !== binCount) {
+      this.spectrumBuffer = new Uint8Array(binCount);
+    }
+    this.masterAnalyser.getByteFrequencyData(this.spectrumBuffer);
+    return this.spectrumBuffer;
   }
 
   destroy(): void {
+    this._detachContextStateListener();
     for (const id of Array.from(this.channels.keys())) {
       this.removeChannel(id);
     }
