@@ -4,6 +4,7 @@ import {
   type JamSessionPermissions,
   type MasterAudioTap,
 } from '../shared/jam-session-bridge.ts';
+import { KeyboardPianoController } from '../shared/jamconnect-app.ts';
 import type { SavedAppSnapshot } from '../shared/sdk.ts';
 import type { PatternPayloadState, RemoteMidiNoteInput } from '../shared/types.ts';
 import {
@@ -4121,7 +4122,7 @@ function bindUIEvents(): void {
     if (e.code === 'Space') {
       e.preventDefault();
       void togglePlayback();
-    } else if (e.key.toLowerCase() === 'k') {
+    } else if (e.altKey && e.key.toLowerCase() === 'k') {
       kickToggleBtn?.click();
     }
   });
@@ -4135,6 +4136,41 @@ function bindUIEvents(): void {
     if (state.activeTab === 'sound') sidechainEQ.renderFrame();
   });
 }
+
+const keyboardPiano = new KeyboardPianoController({
+  defaultOctave: 2,
+  minOctave: 1,
+  maxOctave: 4,
+  onNoteDown: (_noteName, midiNote, velocity) => {
+    const trigger = (): void => {
+      if (keyboardPiano.activeNoteCount === 0 || !audio.filterEnv || !audio.ampEnv) return;
+      const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
+      const freq = midiToFreq(midiNote);
+      const normVel = Math.max(0.1, Math.min(1, velocity / 127));
+      const isAccent = velocity > 100;
+      const boostMult = isAccent ? 1 + (state.synth.accentBoost / 100) * 0.65 : 1.0;
+      triggerBassFrequency(freq, now);
+      audio.filterEnv.baseFrequency = state.synth.cutoff;
+      audio.filterEnv.octaves = hzToOctaves(state.synth.cutoff, state.synth.envAmt * boostMult);
+      audio.filterEnv.triggerAttack?.(now, 1);
+      audio.ampEnv.triggerAttack?.(now, normVel);
+      bridge.sendLiveMidiNote(midiNote, velocity, true, 0);
+    };
+    if (state.audioInitialized) {
+      trigger();
+    } else {
+      void initAudioEngine().then(trigger);
+    }
+  },
+  onNoteUp: (_noteName, midiNote, activeNoteCount) => {
+    if (activeNoteCount === 0) {
+      const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
+      audio.filterEnv?.triggerRelease?.(now);
+      audio.ampEnv?.triggerRelease?.(now);
+    }
+    bridge.sendLiveMidiNote(midiNote, 0, false, 0);
+  },
+});
 
 // ---------------------------------------------------------------------------
 // Bootstrap
@@ -4153,6 +4189,7 @@ function bootstrap(): void {
   syncSynthUIToState();
   updateHeaderHUD();
   bindUIEvents();
+  keyboardPiano.attach();
 
   bridge.controller.subscribe(() => {
     updateJamStatusBadges();

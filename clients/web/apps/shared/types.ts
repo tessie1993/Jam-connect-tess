@@ -117,4 +117,6 @@ export interface JamAppProfileConfig {
   broadcastSequencerNotes?: boolean;
   /** Optional DOM id of the container where the unified JAM tab mounts (defaults to `"jam-tab-root"`). */
   jamTabContainerId?: string;
+  /** Default base octave for computer-keyboard piano input (defaults to `3`). */
+  defaultKeyboardOctave?: number;
 }

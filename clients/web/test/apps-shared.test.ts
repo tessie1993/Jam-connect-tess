@@ -10,7 +10,15 @@ import {
 import { AudioGraphBase } from '../apps/shared/audiograph-base.ts';
 import { ParameterCcBridge } from '../apps/shared/param-cc-bridge.ts';
 import { formatLatencyCompMs } from '../apps/shared/jam-tab.ts';
-import { isPatternTargetCompatible } from '../apps/shared/jamconnect-app.ts';
+import {
+  JamConnectApp,
+  KEYBOARD_PIANO_SEMITONE_BY_CODE,
+  KeyboardPianoController,
+  isEditableEventTarget,
+  isPatternTargetCompatible,
+  resolveKeyboardEventCode,
+  resolveKeyboardPianoNote,
+} from '../apps/shared/jamconnect-app.ts';
 import {
   JamSessionBridge,
   createMasterAudioTap,
@@ -767,5 +775,282 @@ test('AudioGraphBase defaults post-limiter makeupGain to unity and passes Tone.j
   } finally {
     if (prevTone === undefined) delete (globalThis as { Tone?: unknown }).Tone;
     else (globalThis as { Tone?: unknown }).Tone = prevTone;
+  }
+});
+
+test('keyboard piano helpers map QWERTY keys to MIDI notes and detect editable targets', () => {
+  assert.equal(KEYBOARD_PIANO_SEMITONE_BY_CODE.KeyA, 0);
+  assert.equal(KEYBOARD_PIANO_SEMITONE_BY_CODE.KeyW, 1);
+  assert.equal(KEYBOARD_PIANO_SEMITONE_BY_CODE.KeyK, 12);
+  assert.equal(KEYBOARD_PIANO_SEMITONE_BY_CODE.Semicolon, 16);
+
+  const c2 = resolveKeyboardPianoNote('KeyA', 2);
+  assert.deepEqual(c2, { code: 'KeyA', midiNote: 36, noteName: 'C2', pitchClass: 'C', octave: 2 });
+
+  const cSharp3 = resolveKeyboardPianoNote('KeyW', 3);
+  assert.deepEqual(cSharp3, {
+    code: 'KeyW',
+    midiNote: 49,
+    noteName: 'C#3',
+    pitchClass: 'C#',
+    octave: 3,
+  });
+
+  const e4 = resolveKeyboardPianoNote('Semicolon', 3);
+  assert.deepEqual(e4, {
+    code: 'Semicolon',
+    midiNote: 64,
+    noteName: 'E4',
+    pitchClass: 'E',
+    octave: 4,
+  });
+
+  assert.equal(resolveKeyboardPianoNote('KeyQ', 3), null);
+  assert.equal(resolveKeyboardEventCode({ code: 'KeyS', key: 's' }), 'KeyS');
+  assert.equal(resolveKeyboardEventCode({ code: '', key: 'A' }), 'KeyA');
+  assert.equal(resolveKeyboardEventCode({ code: '', key: ';' }), 'Semicolon');
+
+  assert.equal(isEditableEventTarget({ tagName: 'INPUT' } as unknown as EventTarget), true);
+  assert.equal(isEditableEventTarget({ tagName: 'textarea' } as unknown as EventTarget), true);
+  assert.equal(isEditableEventTarget({ tagName: 'SELECT' } as unknown as EventTarget), true);
+  assert.equal(
+    isEditableEventTarget({ tagName: 'DIV', isContentEditable: true } as unknown as EventTarget),
+    true,
+  );
+  assert.equal(isEditableEventTarget({ tagName: 'BUTTON' } as unknown as EventTarget), false);
+  assert.equal(isEditableEventTarget(null), false);
+});
+
+test('JamConnectApp wires window keydown/keyup/blur as a piano keyboard with octave shifting and guards', () => {
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  const prevTone = (globalThis as { Tone?: unknown }).Tone;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  const activeButtons = new Map<string, Set<string>>();
+  const makePianoBtn = (label: string) => {
+    const classes = new Set<string>();
+    activeButtons.set(label, classes);
+    return {
+      textContent: label,
+      classList: {
+        toggle: (cls: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classes.has(cls)) classes.delete(cls);
+            else classes.add(cls);
+          } else if (force) {
+            classes.add(cls);
+          } else {
+            classes.delete(cls);
+          }
+        },
+      },
+    };
+  };
+  const pianoButtons = [makePianoBtn('C'), makePianoBtn('C#'), makePianoBtn('D'), makePianoBtn('E')];
+
+  (globalThis as { document?: unknown }).document = {
+    getElementById: (id: string) =>
+      id === 'piano' ? { querySelectorAll: () => pianoButtons } : null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  };
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  (globalThis as { Tone?: unknown }).Tone = {
+    now: () => 1.5,
+    Transport: { bpm: { value: 120 } },
+  };
+  globalThis.setInterval = (() => 1) as unknown as typeof setInterval;
+  globalThis.clearInterval = (() => {}) as unknown as typeof clearInterval;
+
+  const noteOnCalls: Array<{ channel: number; note: string | number; velocity: number; time?: number }> = [];
+  const noteOffCalls: Array<{ channel: number; note: string | number; time?: number }> = [];
+
+  const mockAudioGraph = {
+    params: {},
+    isAudioStarted: true,
+    volume: 1,
+    devices: { instruments: {}, modules: {}, effects: {} },
+    onAudioInitialized: null as (() => void) | null,
+    toDestination: () => {},
+    initializeAudio: async () => {},
+    getDeviceByName: () => ({ connect: () => ({}) }),
+    getParameterValues: () => ({}),
+    getAudioContext: () => null,
+    getMixerSourceNode: () => null,
+    getAudioStream: () => null,
+    setLocalSpeakerMuted: () => {},
+    onMidiNoteOn: (channel: number, note: string | number, velocity: number, time?: number) => {
+      noteOnCalls.push({ channel, note, velocity, time });
+    },
+    onMidiNoteOff: (channel: number, note: string | number, time?: number) => {
+      noteOffCalls.push({ channel, note, time });
+    },
+  };
+
+  const dispatchWin = (type: string, event?: Record<string, unknown>) => {
+    for (const fn of listeners.get(type) ?? []) {
+      fn(event);
+    }
+  };
+
+  try {
+    const app = new JamConnectApp(mockAudioGraph as never, {
+      appType: 'jam-test',
+      defaultDisplayName: 'JamTest',
+      defaultKeyboardOctave: 3,
+    });
+    app.init();
+
+    // Press KeyA -> C3 (MIDI 48)
+    dispatchWin('keydown', { code: 'KeyA', key: 'a', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(noteOnCalls.length, 1);
+    assert.equal(noteOnCalls[0].note, 'C3');
+    assert.equal(Math.round(noteOnCalls[0].velocity * 127), 100);
+    assert.equal(activeButtons.get('C')!.has('active'), true);
+    assert.equal(app.activeKeyboardNoteCount, 1);
+
+    // Repeated keydown is ignored
+    dispatchWin('keydown', { code: 'KeyA', key: 'a', repeat: true, target: { tagName: 'BODY' } });
+    assert.equal(noteOnCalls.length, 1);
+
+    // Shift + KeyW -> C#3 accented velocity (120)
+    dispatchWin('keydown', {
+      code: 'KeyW',
+      key: 'W',
+      shiftKey: true,
+      repeat: false,
+      target: { tagName: 'BODY' },
+    });
+    assert.equal(noteOnCalls.length, 2);
+    assert.equal(noteOnCalls[1].note, 'C#3');
+    assert.equal(Math.round(noteOnCalls[1].velocity * 127), 120);
+    assert.equal(app.activeKeyboardNoteCount, 2);
+
+    // Octave shift while holding keys still releases original pitch on keyup
+    dispatchWin('keydown', { code: 'KeyX', key: 'x', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(app.keyboardOctave, 4);
+
+    dispatchWin('keyup', { code: 'KeyA', key: 'a' });
+    assert.equal(noteOffCalls.length, 1);
+    assert.equal(noteOffCalls[0].note, 'C3');
+    assert.equal(activeButtons.get('C')!.has('active'), false);
+    assert.equal(app.activeKeyboardNoteCount, 1);
+
+    // Window blur releases remaining held notes
+    dispatchWin('blur');
+    assert.equal(noteOffCalls.length, 2);
+    assert.equal(noteOffCalls[1].note, 'C#3');
+    assert.equal(activeButtons.get('C#')!.has('active'), false);
+    assert.equal(app.activeKeyboardNoteCount, 0);
+
+    // Pressing KeyA in octave 4 now triggers C4
+    dispatchWin('keydown', { code: 'KeyA', key: 'a', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(noteOnCalls[2].note, 'C4');
+    dispatchWin('keyup', { code: 'KeyA', key: 'a' });
+
+    // Editable targets and modifier shortcuts are ignored
+    dispatchWin('keydown', { code: 'KeyD', key: 'd', repeat: false, target: { tagName: 'INPUT' } });
+    dispatchWin('keydown', {
+      code: 'KeyD',
+      key: 'd',
+      ctrlKey: true,
+      repeat: false,
+      target: { tagName: 'BODY' },
+    });
+    assert.equal(noteOnCalls.length, 3);
+
+    // Octave down via KeyZ
+    dispatchWin('keydown', { code: 'KeyZ', key: 'z', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(app.keyboardOctave, 3);
+
+    // Cleanup removes listeners
+    app.disposeKeyboardListeners();
+    dispatchWin('keydown', { code: 'KeyD', key: 'd', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(noteOnCalls.length, 3);
+  } finally {
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+    if (prevTone === undefined) delete (globalThis as { Tone?: unknown }).Tone;
+    else (globalThis as { Tone?: unknown }).Tone = prevTone;
+  }
+});
+
+test('KeyboardPianoController works standalone for JamSessionBridge apps with octave clamping and blur cleanup', () => {
+  const prevWin = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+
+  const dispatchWin = (type: string, event?: Record<string, unknown>) => {
+    for (const fn of listeners.get(type) ?? []) fn(event);
+  };
+
+  const downEvents: Array<{ noteName: string; midiNote: number; velocity: number }> = [];
+  const upEvents: Array<{ noteName: string; midiNote: number; activeCount: number }> = [];
+  const octaveChanges: number[] = [];
+
+  try {
+    const piano = new KeyboardPianoController({
+      defaultOctave: 2,
+      minOctave: 1,
+      maxOctave: 3,
+      onNoteDown: (noteName, midiNote, velocity) => downEvents.push({ noteName, midiNote, velocity }),
+      onNoteUp: (noteName, midiNote, activeCount) => upEvents.push({ noteName, midiNote, activeCount }),
+      onOctaveChange: (oct) => octaveChanges.push(oct),
+    });
+    piano.attach();
+
+    dispatchWin('keydown', { code: 'KeyA', key: 'a', repeat: false, target: { tagName: 'BODY' } });
+    dispatchWin('keydown', { code: 'KeyS', key: 's', repeat: false, target: { tagName: 'BODY' } });
+    assert.deepEqual(downEvents, [
+      { noteName: 'C2', midiNote: 36, velocity: 100 },
+      { noteName: 'D2', midiNote: 38, velocity: 100 },
+    ]);
+
+    // Release first key while second is still held -> activeCount === 1
+    dispatchWin('keyup', { code: 'KeyA', key: 'a' });
+    assert.deepEqual(upEvents, [{ noteName: 'C2', midiNote: 36, activeCount: 1 }]);
+
+    // Octave clamping (1..3)
+    dispatchWin('keydown', { code: 'KeyZ', key: 'z', repeat: false, target: { tagName: 'BODY' } });
+    dispatchWin('keydown', { code: 'KeyZ', key: 'z', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(piano.octave, 1);
+    assert.deepEqual(octaveChanges, [1]);
+
+    // Blur releases remaining held key
+    dispatchWin('blur');
+    assert.equal(upEvents.length, 2);
+    assert.deepEqual(upEvents[1], { noteName: 'D2', midiNote: 38, activeCount: 0 });
+    assert.equal(piano.activeNoteCount, 0);
+
+    piano.dispose();
+    dispatchWin('keydown', { code: 'KeyA', key: 'a', repeat: false, target: { tagName: 'BODY' } });
+    assert.equal(downEvents.length, 2);
+  } finally {
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
   }
 });

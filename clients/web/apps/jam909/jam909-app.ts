@@ -43,6 +43,7 @@ export class Jam909App extends JamConnectApp {
       visualizerStrokeColor: '#FBBF24',
       visualizerBackgroundColor: '#151B24',
       defaultBpm: 120,
+      defaultKeyboardOctave: 2,
       patternCodec: jam909PatternCodec,
       presetStoragePrefix: 'jam909',
       noteBridge: {
@@ -260,6 +261,20 @@ export class Jam909App extends JamConnectApp {
     time: number,
   ): void {
     this.playDrum(instrumentName, time, Boolean(stepData.accent));
+  }
+
+  override onKeyboardNoteDown(_noteName: string, midiNote: number, velocity: number): void {
+    const drum = midiNoteToDrum(midiNote);
+    if (!drum) return;
+    this.runWithAudio((now) => {
+      this.playDrum(drum, now, velocity >= ACCENT_MIDI_VELOCITY_THRESHOLD);
+      this.sendLiveMidiNote(midiNote, velocity, true, 0);
+    });
+  }
+
+  override onKeyboardNoteUp(_noteName: string, midiNote: number): void {
+    if (!midiNoteToDrum(midiNote)) return;
+    this.sendLiveMidiNote(midiNote, 0, false, 0);
   }
 
   playDrum(instrumentName: string, time: number, accent: boolean): void {
