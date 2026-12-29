@@ -2,6 +2,7 @@ import {
   JamSessionBridge,
   type JamSessionPermissions,
 } from '../shared/jam-session-bridge.ts';
+import { KeyboardPianoController } from '../shared/jamconnect-app.ts';
 import type { SavedAppSnapshot } from '../shared/sdk.ts';
 import type { PatternPayloadState, RemoteMidiNoteInput } from '../shared/types.ts';
 import {
@@ -75,6 +76,7 @@ export class App {
   readonly audio: AudioGraph;
   readonly scope: Oscilloscope;
   readonly bridge: JamSessionBridge;
+  readonly keyboardPiano: KeyboardPianoController;
   readonly modules: {
     sequencer: SequencerModule;
     voice: AnalogVoiceModule;
@@ -99,6 +101,31 @@ export class App {
     this.state = createInitialAppState();
     this.tracks = createInitialTracks();
     this.analogVoiceParams = { ...DEFAULT_ANALOG_VOICE_PARAMS };
+
+    this.keyboardPiano = new KeyboardPianoController({
+      defaultOctave: 2,
+      minOctave: 2,
+      maxOctave: 2,
+      onNoteDown: (_noteName, midiNote, velocity) => {
+        const trackIdx = midiNoteToTrackIndex(midiNote);
+        if (trackIdx === null) return;
+        const trigger = (): void => {
+          const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
+          const vel = Math.max(0.05, Math.min(1.0, velocity / 127));
+          this.audio.triggerTrackSample(trackIdx, now, { velocity: vel });
+          this.bridge.sendLiveMidiNote(midiNote, velocity, true, 0);
+        };
+        if (this.state.audioReady) {
+          trigger();
+        } else {
+          void this.audio.ensureReady().then(trigger);
+        }
+      },
+      onNoteUp: (_noteName, midiNote) => {
+        if (midiNoteToTrackIndex(midiNote) === null) return;
+        this.bridge.sendLiveMidiNote(midiNote, 0, false, 0);
+      },
+    });
 
     this.audio = new AudioGraph({
       state: this.state,
@@ -1234,6 +1261,7 @@ export class App {
         this.switchTab(tabKeys[e.key]);
       }
     });
+    this.keyboardPiano.attach();
 
     // BPM Controls (routed through JamSessionBridge)
     const updateBpm = (val: number): void => {

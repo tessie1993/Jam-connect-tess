@@ -25,6 +25,7 @@ export class JamFMApp extends JamConnectApp {
       visualizerStrokeColor: '#FBBF24',
       visualizerBackgroundColor: '#151B24',
       defaultBpm: 124,
+      defaultKeyboardOctave: 3,
       patternCodec: jamFmPatternCodec,
       presetStoragePrefix: 'jam-fm',
       noteBridge: {
@@ -169,6 +170,37 @@ export class JamFMApp extends JamConnectApp {
     const velocity = typeof fmStep.velocity === 'number' ? fmStep.velocity : fmStep.accent ? 1 : 0.8;
     const stepDuration = fmStep.duration ?? duration;
     this.fmAudioGraph.playNote(note, velocity, Boolean(fmStep.slide), stepDuration, time);
+  }
+
+  override get keyboardOctave(): number {
+    return this.fmSequencer?.currentOctave ?? super.keyboardOctave;
+  }
+  override set keyboardOctave(value: number) {
+    if (!Number.isFinite(value)) return;
+    const clamped = Math.max(1, Math.min(5, Math.floor(value)));
+    super.keyboardOctave = clamped;
+    if (this.fmSequencer) {
+      this.fmSequencer.currentOctave = clamped;
+    }
+  }
+
+  override onKeyboardNoteDown(noteName: string, midiNote: number, velocity: number): void {
+    this.runWithAudio(
+      (now) => {
+        this.fmAudioGraph.startNote(noteName, velocity / 127, now);
+        this.sendLiveMidiNote(midiNote, velocity, true, 0);
+        this.fmSequencer.stepNoteClicked(noteName);
+      },
+      () => this.activeKeyboardNoteCount > 0,
+    );
+  }
+
+  override onKeyboardNoteUp(_noteName: string, midiNote: number): void {
+    if (this.activeKeyboardNoteCount === 0) {
+      const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
+      this.fmAudioGraph.stopNote(now);
+    }
+    this.sendLiveMidiNote(midiNote, 0, false, 0);
   }
 
   override init(): void {
