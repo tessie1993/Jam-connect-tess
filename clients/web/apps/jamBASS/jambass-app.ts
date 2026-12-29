@@ -214,6 +214,7 @@ interface AudioEngine {
   filterEnv: JamBassEnvNode | null;
   ampEnv: JamBassEnvNode | null;
   distortion: JamBassDistortionNode | null;
+  distortionLowpass: JamBassFilterNode | null;
   hpf: JamBassFilterNode | null;
   midEQ: JamBassFilterNode | null;
   sidechainGain: JamBassGainNode | null;
@@ -563,9 +564,21 @@ function freqToNoteLabel(midi: number): string {
   return `${name}${oct}`;
 }
 
+const MAX_FILTER_ENV_CEILING_HZ = 11000;
+
 function hzToOctaves(baseHz: number, envHz: number): number {
   const safeBase = Math.max(20, baseHz);
-  return Math.max(0.01, Math.min(8, Math.log2((safeBase + Math.max(0, envHz)) / safeBase)));
+  const maxOctaves = Math.max(0, Math.log2(MAX_FILTER_ENV_CEILING_HZ / safeBase));
+  if (maxOctaves <= 0) return 0;
+  const targetHz = Math.min(MAX_FILTER_ENV_CEILING_HZ, safeBase + Math.max(0, envHz));
+  return Math.max(0, Math.min(maxOctaves, Math.log2(targetHz / safeBase)));
+}
+
+function safeFilterQ(resonance: number): number {
+  const clamped = Math.max(0.5, Math.min(15, Number.isFinite(resonance) ? resonance : 4.5));
+  if (clamped <= 6) return clamped;
+  // Softly compress high Q values on the -24 dB/oct cascaded biquad to prevent harsh spikes.
+  return 6 + (clamped - 6) * 0.5;
 }
 
 function slugify(str: string): string {
@@ -1745,6 +1758,7 @@ const audio: AudioEngine = {
   filterEnv: null,
   ampEnv: null,
   distortion: null,
+  distortionLowpass: null,
   hpf: null,
   midEQ: null,
   sidechainGain: null,
@@ -1822,29 +1836,34 @@ async function initAudioEngine(): Promise<void> {
       type: 'lowpass',
       frequency: state.synth.cutoff,
       rolloff: -24,
-      Q: state.synth.resonance,
+      Q: safeFilterQ(state.synth.resonance),
     });
     audio.filterEnv = new Tone.FrequencyEnvelope({
-      attack: 0.002,
+      attack: 0.0035,
       decay: Math.max(0.005, state.synth.fltDecay / 1000),
       sustain: 0.0,
       release: 0.025,
       baseFrequency: state.synth.cutoff,
       octaves: hzToOctaves(state.synth.cutoff, state.synth.envAmt),
-      exponent: 2.6,
+      exponent: 2.2,
     }) as unknown as JamBassEnvNode;
     audio.filterEnv.connect(audio.filter.frequency);
 
     audio.ampEnv = new Tone.AmplitudeEnvelope({
-      attack: Math.max(0.001, state.synth.ampAttack / 1000),
+      attack: Math.max(0.0025, state.synth.ampAttack / 1000),
       decay: Math.max(0.01, state.synth.ampDecay / 1000),
       sustain: state.synth.ampSustain,
-      release: Math.max(0.005, state.synth.ampRelease / 1000),
+      release: Math.max(0.008, state.synth.ampRelease / 1000),
     }) as unknown as JamBassEnvNode;
 
     audio.distortion = new ctors.Distortion({
       distortion: (state.synth.drive / 100) * 0.45,
-      oversample: 'none',
+      oversample: '2x',
+    });
+    audio.distortionLowpass = new ctors.Filter({
+      type: 'lowpass',
+      frequency: 7800,
+      rolloff: -12,
     });
     audio.hpf = new ctors.Filter({
       type: 'highpass',
@@ -1877,7 +1896,8 @@ async function initAudioEngine(): Promise<void> {
     audio.subGain.connect(audio.filter);
     audio.filter.connect(audio.ampEnv);
     audio.ampEnv.connect(audio.distortion);
-    audio.distortion.connect(audio.hpf);
+    audio.distortion.connect(audio.distortionLowpass);
+    audio.distortionLowpass.connect(audio.hpf);
     audio.hpf.connect(audio.midEQ);
     if (audio.sidechainEQ.input && audio.sidechainEQ.output) {
       audio.midEQ.connect(audio.sidechainEQ.input);
@@ -1899,19 +1919,19 @@ async function initAudioEngine(): Promise<void> {
     audio.kickAnalyser = new Tone.Analyser('waveform', 256);
     audio.kickSynth = new ctors.MembraneSynth({
       pitchDecay: Math.max(0.01, state.kickDecay / 1000),
-      octaves: 5.5,
+      octaves: 4.8,
       oscillator: { type: 'sine' },
-      envelope: { attack: 0.001, decay: 0.21, sustain: 0.0, release: 0.04 },
+      envelope: { attack: 0.0025, decay: 0.21, sustain: 0.0, release: 0.04 },
     });
     audio.kickSynth.connect(audio.kickBus);
 
     audio.kickClick = new ctors.NoiseSynth({
-      noise: { type: 'white' },
-      envelope: { attack: 0.0005, decay: 0.011, sustain: 0, release: 0.004 },
+      noise: { type: 'pink' },
+      envelope: { attack: 0.0018, decay: 0.011, sustain: 0, release: 0.004 },
     });
-    const clickFilter = new ctors.Filter({ type: 'bandpass', frequency: 3600, Q: 2.0 });
+    const clickFilter = new ctors.Filter({ type: 'bandpass', frequency: 2400, Q: 1.4 });
     audio.kickClickGain = new Tone.Gain(
-      (state.kickPunch / 100) * 0.4,
+      (state.kickPunch / 100) * 0.28,
     ) as unknown as JamBassGainNode;
     audio.kickClick.connect(clickFilter);
     clickFilter.connect(audio.kickClickGain);
@@ -1939,23 +1959,32 @@ async function initAudioEngine(): Promise<void> {
 function triggerSidechainDuck(time: number): void {
   if (!audio.sidechainGain) return;
   const g = audio.sidechainGain.gain;
+  const safeTime = Math.max(0, time);
   if (!state.synth.scEnabled || state.synth.scDepth <= 0) {
-    g.cancelScheduledValues?.(time);
-    g.setValueAtTime?.(1.0, time);
+    if (typeof g.cancelAndHoldAtTime === 'function') {
+      g.cancelAndHoldAtTime(safeTime);
+    } else {
+      g.cancelScheduledValues?.(safeTime);
+    }
+    g.setValueAtTime?.(1.0, safeTime);
     return;
   }
-  const t0 = Math.max(time, audio.lastScScheduleEnd + 0.0001);
+  const t0 = safeTime;
   const floorGain = Math.max(
     0.0001,
     1 - Math.min(1, Math.max(0, state.synth.scDepth / 100)) * 0.9999,
   );
-  const tAttackEnd = t0 + Math.max(0.0005, state.synth.scAttack / 1000);
+  const tAttackEnd = t0 + Math.max(0.0035, state.synth.scAttack / 1000);
   const tHoldEnd = tAttackEnd + Math.max(0, state.synth.scHold / 1000);
   const tReleaseEnd = tHoldEnd + Math.max(0.01, state.synth.scRelease / 1000);
   audio.lastScScheduleEnd = tReleaseEnd;
 
-  g.cancelScheduledValues?.(t0);
-  g.setValueAtTime?.(1.0, t0);
+  if (typeof g.cancelAndHoldAtTime === 'function') {
+    g.cancelAndHoldAtTime(t0);
+  } else {
+    g.cancelScheduledValues?.(t0);
+    g.setValueAtTime?.(1.0, t0);
+  }
   g.linearRampToValueAtTime?.(floorGain, tAttackEnd);
   g.setValueAtTime?.(floorGain, tHoldEnd);
   if (state.synth.scCurve === 'exponential') {
@@ -1965,15 +1994,25 @@ function triggerSidechainDuck(time: number): void {
   }
 }
 
+function scheduleBassPitch(param: JamBassNumericParam | undefined, freq: number, time: number): void {
+  if (!param) return;
+  const safeTime = Math.max(0, time);
+  if (typeof param.setTargetAtTime === 'function') {
+    param.setTargetAtTime(freq, safeTime, 0.001);
+  } else {
+    param.setValueAtTime?.(freq, safeTime);
+  }
+}
+
 function triggerBassFrequency(freq: number, time: number): void {
   const isFat = state.synth.waveform === 'fatsawtooth';
   if (isFat) {
-    audio.fatOsc?.frequency.setValueAtTime?.(freq, time);
+    scheduleBassPitch(audio.fatOsc?.frequency, freq, time);
   } else {
-    audio.stdOsc?.frequency.setValueAtTime?.(freq, time);
+    scheduleBassPitch(audio.stdOsc?.frequency, freq, time);
   }
   if (state.synth.subMix > 0) {
-    audio.subOsc?.frequency.setValueAtTime?.(freq * 0.5, time);
+    scheduleBassPitch(audio.subOsc?.frequency, freq * 0.5, time);
   }
   if (state.synth.phaseRetrig && audio.lastAppliedPhase !== state.synth.startPhase) {
     if (audio.stdOsc) audio.stdOsc.phase = state.synth.startPhase;
@@ -1985,36 +2024,38 @@ function triggerBassFrequency(freq: number, time: number): void {
 
 function handleStepTrigger(time: number, stepIdx: number): void {
   if (!state.audioInitialized) return;
+  const safeTime = Math.max(0, time);
   if (stepIdx % 4 === 0) {
     if (audio.kickSynth) {
       audio.kickSynth.triggerAttackRelease(
         Math.max(40, Math.min(58, midiToFreq(getMidiNote(state.rootKey, 1, 0)))),
         '16n',
-        time,
+        safeTime,
         0.95,
       );
       if (state.kickPunch > 0 && audio.kickClick) {
-        audio.kickClick.triggerAttackRelease('64n', time, 0.85);
+        audio.kickClick.triggerAttackRelease('64n', safeTime, 0.85);
       }
     }
-    triggerSidechainDuck(time);
+    triggerSidechainDuck(safeTime);
   }
 
   const stepData = state.steps[stepIdx];
   if (stepData && stepData.active && audio.filterEnv && audio.ampEnv) {
     const freq = midiToFreq(getMidiNote(state.rootKey, state.octave, stepData.semitone));
-    triggerBassFrequency(freq, time);
+    triggerBassFrequency(freq, safeTime);
     const boostMult = stepData.accent ? 1 + (state.synth.accentBoost / 100) * 0.65 : 1.0;
     audio.filterEnv.baseFrequency = state.synth.cutoff;
     audio.filterEnv.octaves = hzToOctaves(state.synth.cutoff, state.synth.envAmt * boostMult);
     const gateSec = Math.max(0.015, (60 / state.bpm / 4) * stepData.gate);
-    audio.filterEnv.triggerAttackRelease(gateSec, time);
-    audio.ampEnv.triggerAttackRelease(gateSec, time, stepData.accent ? 1.0 : 0.84);
+    audio.filterEnv.triggerAttackRelease(gateSec, safeTime);
+    audio.ampEnv.triggerAttackRelease(gateSec, safeTime, stepData.accent ? 1.0 : 0.84);
   }
 }
 
 function handleRemoteMidiNote(input: RemoteMidiNoteInput): void {
   if (!state.audioInitialized || !audio.filterEnv || !audio.ampEnv) return;
+  const safeTime = Math.max(0, input.scheduledAudioTimeSec);
   if (input.isOn) {
     // Active-sequencer guard: do not override a running non-empty bass sequence.
     if (input.isSequencerPlaying && state.steps.some((s) => s.active)) {
@@ -2024,14 +2065,14 @@ function handleRemoteMidiNote(input: RemoteMidiNoteInput): void {
     const normVel = Math.max(0.1, Math.min(1, input.velocity / 127));
     const isAccent = input.velocity > 100;
     const boostMult = isAccent ? 1 + (state.synth.accentBoost / 100) * 0.65 : 1.0;
-    triggerBassFrequency(freq, input.scheduledAudioTimeSec);
+    triggerBassFrequency(freq, safeTime);
     audio.filterEnv.baseFrequency = state.synth.cutoff;
     audio.filterEnv.octaves = hzToOctaves(state.synth.cutoff, state.synth.envAmt * boostMult);
-    audio.filterEnv.triggerAttack?.(input.scheduledAudioTimeSec, 1);
-    audio.ampEnv.triggerAttack?.(input.scheduledAudioTimeSec, normVel);
+    audio.filterEnv.triggerAttack?.(safeTime, 1);
+    audio.ampEnv.triggerAttack?.(safeTime, normVel);
   } else {
-    audio.filterEnv.triggerRelease?.(input.scheduledAudioTimeSec);
-    audio.ampEnv.triggerRelease?.(input.scheduledAudioTimeSec);
+    audio.filterEnv.triggerRelease?.(safeTime);
+    audio.ampEnv.triggerRelease?.(safeTime);
   }
 }
 
@@ -2069,7 +2110,7 @@ function syncAudioEngineToState(): void {
   if (audio.subGain) audio.subGain.gain.value = (s.subMix / 100) * 0.6;
   if (audio.filter) {
     audio.filter.frequency.value = s.cutoff;
-    audio.filter.Q.value = s.resonance;
+    audio.filter.Q.value = safeFilterQ(s.resonance);
   }
   if (audio.filterEnv) {
     audio.filterEnv.baseFrequency = s.cutoff;
@@ -2077,10 +2118,10 @@ function syncAudioEngineToState(): void {
     audio.filterEnv.octaves = hzToOctaves(s.cutoff, s.envAmt);
   }
   if (audio.ampEnv) {
-    audio.ampEnv.attack = Math.max(0.001, s.ampAttack / 1000);
+    audio.ampEnv.attack = Math.max(0.0025, s.ampAttack / 1000);
     audio.ampEnv.decay = Math.max(0.01, s.ampDecay / 1000);
     audio.ampEnv.sustain = s.ampSustain;
-    audio.ampEnv.release = Math.max(0.005, s.ampRelease / 1000);
+    audio.ampEnv.release = Math.max(0.008, s.ampRelease / 1000);
   }
   if (audio.distortion) audio.distortion.distortion = (s.drive / 100) * 0.45;
   if (audio.hpf) audio.hpf.frequency.value = s.hpf;
@@ -2088,13 +2129,13 @@ function syncAudioEngineToState(): void {
   if (audio.bassVol) audio.bassVol.volume.value = s.bassVol;
   audio.sidechainEQ.setMasterBypass(Boolean(s.sidechainEQ?.bypass), false);
   if (!s.scEnabled && audio.sidechainGain) {
-    const now = Tone.now();
+    const now = Math.max(0, Tone.now());
     audio.sidechainGain.gain.cancelScheduledValues?.(now);
     audio.sidechainGain.gain.setValueAtTime?.(1.0, now);
   }
   if (audio.polarityGain) audio.polarityGain.gain.value = s.phaseInvert ? -1 : 1;
   if (audio.microDelay) {
-    audio.microDelay.delayTime.value = Math.min(0.09, Math.max(0, s.microDelay / 1000));
+    audio.microDelay.delayTime.value = Math.min(0.05, Math.max(0, s.microDelay / 1000));
   }
   if (audio.kickMuteGain) {
     if (audio.kickMuteGain.gain.rampTo) {
@@ -2104,7 +2145,7 @@ function syncAudioEngineToState(): void {
     }
   }
   if (audio.kickVol) audio.kickVol.volume.value = state.kickVol;
-  if (audio.kickClickGain) audio.kickClickGain.gain.value = (state.kickPunch / 100) * 0.4;
+  if (audio.kickClickGain) audio.kickClickGain.gain.value = (state.kickPunch / 100) * 0.28;
   if (audio.kickSynth) audio.kickSynth.pitchDecay = Math.max(0.01, state.kickDecay / 1000);
 }
 
@@ -3102,27 +3143,32 @@ async function renderAndDownloadWav(): Promise<void> {
           type: 'lowpass',
           frequency: synthSnap.cutoff,
           rolloff: -24,
-          Q: synthSnap.resonance,
+          Q: safeFilterQ(synthSnap.resonance),
         });
         const filterEnv = new Tone.FrequencyEnvelope({
-          attack: 0.002,
+          attack: 0.0035,
           decay: Math.max(0.005, synthSnap.fltDecay / 1000),
           sustain: 0.0,
           release: 0.025,
           baseFrequency: synthSnap.cutoff,
           octaves: hzToOctaves(synthSnap.cutoff, synthSnap.envAmt),
-          exponent: 2.6,
+          exponent: 2.2,
         }) as unknown as JamBassEnvNode;
         filterEnv.connect(filter.frequency);
         const ampEnv = new Tone.AmplitudeEnvelope({
-          attack: Math.max(0.001, synthSnap.ampAttack / 1000),
+          attack: Math.max(0.0025, synthSnap.ampAttack / 1000),
           decay: Math.max(0.01, synthSnap.ampDecay / 1000),
           sustain: synthSnap.ampSustain,
-          release: Math.max(0.005, synthSnap.ampRelease / 1000),
+          release: Math.max(0.008, synthSnap.ampRelease / 1000),
         }) as unknown as JamBassEnvNode;
         const distortion = new ctors.Distortion({
           distortion: (synthSnap.drive / 100) * 0.45,
           oversample: '2x',
+        });
+        const distortionLowpass = new ctors.Filter({
+          type: 'lowpass',
+          frequency: 7800,
+          rolloff: -12,
         });
         const hpf = new ctors.Filter({ type: 'highpass', frequency: synthSnap.hpf, rolloff: -12 });
         const midEQ = new ctors.Filter({
@@ -3136,7 +3182,7 @@ async function renderAndDownloadWav(): Promise<void> {
           synthSnap.phaseInvert ? -1 : 1,
         ) as unknown as JamBassGainNode;
         const microDelay = new Tone.Delay({
-          delayTime: Math.min(0.09, Math.max(0, synthSnap.microDelay / 1000)),
+          delayTime: Math.min(0.05, Math.max(0, synthSnap.microDelay / 1000)),
           maxDelay: 0.1,
         }) as unknown as JamBassDelayNode;
         const bassVolNode = new Tone.Volume(synthSnap.bassVol) as unknown as JamBassVolumeNode;
@@ -3149,24 +3195,25 @@ async function renderAndDownloadWav(): Promise<void> {
         subGain.connect(filter);
         filter.connect(ampEnv);
         ampEnv.connect(distortion);
-        distortion.connect(hpf);
+        distortion.connect(distortionLowpass);
+        distortionLowpass.connect(hpf);
         hpf.connect(midEQ);
 
         const kickBus = new Tone.Gain(1.0) as unknown as JamBassGainNode;
         const kickSynth = new ctors.MembraneSynth({
           pitchDecay: Math.max(0.01, kickDecaySnap / 1000),
-          octaves: 5.5,
+          octaves: 4.8,
           oscillator: { type: 'sine' },
-          envelope: { attack: 0.001, decay: 0.21, sustain: 0.0, release: 0.04 },
+          envelope: { attack: 0.0025, decay: 0.21, sustain: 0.0, release: 0.04 },
         });
         kickSynth.connect(kickBus);
         const kickClick = new ctors.NoiseSynth({
-          noise: { type: 'white' },
-          envelope: { attack: 0.0005, decay: 0.011, sustain: 0, release: 0.004 },
+          noise: { type: 'pink' },
+          envelope: { attack: 0.0018, decay: 0.011, sustain: 0, release: 0.004 },
         });
-        const clickFilter = new ctors.Filter({ type: 'bandpass', frequency: 3600, Q: 2.0 });
+        const clickFilter = new ctors.Filter({ type: 'bandpass', frequency: 2400, Q: 1.4 });
         const kickClickGain = new Tone.Gain(
-          (kickPunchSnap / 100) * 0.4,
+          (kickPunchSnap / 100) * 0.28,
         ) as unknown as JamBassGainNode;
         kickClick.connect(clickFilter);
         clickFilter.connect(kickClickGain);
@@ -3216,9 +3263,8 @@ async function renderAndDownloadWav(): Promise<void> {
         bassVolNode.connect(limiter);
 
         const sixteenthSec = 60 / bpmSnap / 4;
-        let lastScTime = -1;
         for (let stepNum = 0; stepNum < totalSteps; stepNum += 1) {
-          const time = stepNum * sixteenthSec;
+          const time = Math.max(0, stepNum * sixteenthSec);
           const stepIdx = stepNum % 16;
           if (stepIdx % 4 === 0) {
             kickSynth.triggerAttackRelease(
@@ -3229,18 +3275,21 @@ async function renderAndDownloadWav(): Promise<void> {
             );
             if (kickPunchSnap > 0) kickClick.triggerAttackRelease('64n', time, 0.85);
             if (synthSnap.scEnabled && synthSnap.scDepth > 0) {
-              const t0 = Math.max(time, lastScTime + 0.0001);
+              const t0 = time;
               const floorGain = Math.max(
                 0.0001,
                 1 - Math.min(1, Math.max(0, synthSnap.scDepth / 100)) * 0.9999,
               );
-              const tA = t0 + Math.max(0.0005, synthSnap.scAttack / 1000);
+              const tA = t0 + Math.max(0.0035, synthSnap.scAttack / 1000);
               const tH = tA + Math.max(0, synthSnap.scHold / 1000);
               const tR = tH + Math.max(0.01, synthSnap.scRelease / 1000);
-              lastScTime = tR;
               const g = sidechainGain.gain;
-              g.cancelScheduledValues?.(t0);
-              g.setValueAtTime?.(1.0, t0);
+              if (typeof g.cancelAndHoldAtTime === 'function') {
+                g.cancelAndHoldAtTime(t0);
+              } else {
+                g.cancelScheduledValues?.(t0);
+                g.setValueAtTime?.(1.0, t0);
+              }
               g.linearRampToValueAtTime?.(floorGain, tA);
               g.setValueAtTime?.(floorGain, tH);
               if (synthSnap.scCurve === 'exponential') {
@@ -3253,9 +3302,15 @@ async function renderAndDownloadWav(): Promise<void> {
           const stepData = stepsSnap[stepIdx];
           if (stepData && stepData.active) {
             const freq = midiToFreq(getMidiNote(keySnap, octSnap, stepData.semitone));
-            stdOsc.frequency.setValueAtTime?.(freq, time);
-            fatOsc.frequency.setValueAtTime?.(freq, time);
-            subOsc.frequency.setValueAtTime?.(freq * 0.5, time);
+            if (stepNum === 0) {
+              stdOsc.frequency.setValueAtTime?.(freq, time);
+              fatOsc.frequency.setValueAtTime?.(freq, time);
+              subOsc.frequency.setValueAtTime?.(freq * 0.5, time);
+            } else {
+              scheduleBassPitch(stdOsc.frequency, freq, time);
+              scheduleBassPitch(fatOsc.frequency, freq, time);
+              scheduleBassPitch(subOsc.frequency, freq * 0.5, time);
+            }
             if (synthSnap.phaseRetrig) {
               stdOsc.phase = synthSnap.startPhase;
               fatOsc.phase = synthSnap.startPhase;
@@ -3330,6 +3385,7 @@ function applyTransportUIState(isPlaying: boolean): void {
     setText('label-play', 'STOP');
     if (seqLed) seqLed.className = 'w-2.5 h-2.5 rounded-full bg-oled-blue led-cyan shrink-0';
   } else {
+    audio.lastScScheduleEnd = 0;
     state.currentStep = -1;
     updatePlayheadUI(-1);
     drawIdleScope();
@@ -3567,6 +3623,7 @@ async function togglePlayback(): Promise<void> {
     audio.lastScScheduleEnd = 0;
     await bridge.play();
   } else {
+    audio.lastScScheduleEnd = 0;
     bridge.stop();
   }
 }

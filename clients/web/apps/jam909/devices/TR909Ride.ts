@@ -11,10 +11,12 @@ export class TR909Ride {
   metalGain: ToneGainLike;
   wash: ToneNoiseSynthLike;
   washFilter: ToneFilterNode;
+  washLowpass: ToneFilterNode;
   washGain: ToneGainLike;
   cymbalMixer: ToneGainLike;
   bodyFilter: ToneFilterNode;
   bitCrusher: ToneBitCrusherNode;
+  postFilter: ToneFilterNode;
 
   note?: string;
   padNote?: string;
@@ -34,27 +36,27 @@ export class TR909Ride {
     this.stick = new Tone.Synth({
       oscillator: { type: 'sine' },
       envelope: {
-        attack: 0.0005,
+        attack: 0.0018,
         decay: 0.035,
         sustain: 0,
         release: 0.01,
       },
     });
-    this.stickGain = new Tone.Gain(0.4);
+    this.stickGain = new Tone.Gain(0.28);
     this.stick.connect(this.stickGain);
 
     // 2. Metallic Body (FM voice generating inharmonic bronze overtones)
     this.metalCore = new Tone.FMSynth({
       harmonicity: 1.4142, // Non-integer irrational ratio for cymbal dissonance
-      modulationIndex: 14,
+      modulationIndex: 8.5,
       oscillator: { type: 'square' },
       envelope: {
-        attack: 0.002,
+        attack: 0.003,
         decay: this._decay,
         sustain: 0,
         release: 0.1,
       },
-      modulation: { type: 'sawtooth' },
+      modulation: { type: 'triangle' },
       modulationEnvelope: {
         attack: 0.005,
         decay: this._decay * 0.7,
@@ -62,7 +64,7 @@ export class TR909Ride {
         release: 0.1,
       },
     });
-    this.metalGain = new Tone.Gain(0.7);
+    this.metalGain = new Tone.Gain(0.58);
     this.metalCore.connect(this.metalGain);
 
     // 3. High Sizzle / Wash (White noise shaped for high-frequency shimmer)
@@ -80,8 +82,13 @@ export class TR909Ride {
       type: 'highpass',
       rolloff: -12,
     });
+    this.washLowpass = new Tone.Filter({
+      frequency: 11500,
+      type: 'lowpass',
+      rolloff: -12,
+    });
     this.washGain = new Tone.Gain(0.45);
-    this.wash.chain(this.washFilter, this.washGain);
+    this.wash.chain(this.washFilter, this.washLowpass, this.washGain);
 
     // 4. Pre-filter Mixer
     this.cymbalMixer = new Tone.Gain(1);
@@ -101,8 +108,15 @@ export class TR909Ride {
       bits: 6,
     });
 
+    // 7. Post-bitCrusher lowpass to tame ultrasonic quantization aliasing
+    this.postFilter = new Tone.Filter({
+      frequency: 10500,
+      type: 'lowpass',
+      rolloff: -12,
+    });
+
     // Routing chain
-    this.cymbalMixer.chain(this.bodyFilter, this.bitCrusher, this.output);
+    this.cymbalMixer.chain(this.bodyFilter, this.bitCrusher, this.postFilter, this.output);
   }
 
   get decay(): number {
@@ -153,8 +167,8 @@ export class TR909Ride {
     const v = Math.max(0.05, Math.min(velocity, 1));
     const baseFreq = 520 * this._tune;
 
-    // Trigger stick bell transient (~4.2 kHz)
-    this.stick.triggerAttackRelease(4200 * this._tune, '32n', time, v * 0.6);
+    // Trigger stick bell transient (~3.4 kHz)
+    this.stick.triggerAttackRelease(3400 * this._tune, '32n', time, v * 0.6);
 
     // Trigger metallic body
     this.metalCore.triggerAttackRelease(baseFreq, this.decay, time, v * 0.9);
@@ -170,10 +184,12 @@ export class TR909Ride {
     this.metalGain.dispose();
     this.wash.dispose();
     this.washFilter.dispose();
+    this.washLowpass.dispose();
     this.washGain.dispose();
     this.cymbalMixer.dispose();
     this.bodyFilter.dispose();
     this.bitCrusher.dispose();
+    this.postFilter.dispose();
     this.output.dispose();
   }
 }

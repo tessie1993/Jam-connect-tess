@@ -74,17 +74,21 @@ export class JamFMSequencer extends SequencerBase {
     this.pianoNoteButtons.forEach((pianoNote) => {
       const noteName = (pianoNote.textContent ?? '').trim();
       let isHeld = false;
+      let activeNote = '';
       const release = () => {
         if (!isHeld) return;
         isHeld = false;
-        const note = `${noteName}${this.currentOctave}`;
+        const note = activeNote || `${noteName}${this.currentOctave}`;
+        activeNote = '';
         this.fmAudioGraph.stopNote(Tone.now());
         this.onLiveNote?.(note, 0, false);
       };
       pianoNote.addEventListener('pointerdown', async () => {
         const note = `${noteName}${this.currentOctave}`;
         isHeld = true;
+        activeNote = note;
         await this.fmAudioGraph.initializeAudio();
+        if (!isHeld) return;
         this.fmAudioGraph.startNote(note, 1.0, Tone.now());
         this.onLiveNote?.(note, 1.0, true);
         this.stepNoteClicked(note);

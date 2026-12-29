@@ -130,15 +130,25 @@ export class Jam303Sequencer extends SequencerBase {
 
     this.pianoNoteButtons.forEach((pianoNote) => {
       const noteName = (pianoNote.textContent ?? '').trim();
+      let pressed = false;
+      const release = (): void => {
+        if (!pressed) return;
+        pressed = false;
+        if (this.audioGraph.isAudioStarted) {
+          this.audioGraph.stop303Note(Tone.now());
+        }
+      };
       pianoNote.addEventListener('pointerdown', async () => {
+        pressed = true;
         const note = `${noteName}${this.currentOctave}`;
-        await this.audioGraph.initializeAudio();
-        this.audioGraph.start303Note(note, false, Tone.now());
         this.stepNoteClicked(note);
+        await this.audioGraph.initializeAudio();
+        if (!pressed) return;
+        this.audioGraph.start303Note(note, false, Tone.now());
       });
-      pianoNote.addEventListener('pointerup', () => {
-        this.audioGraph.stop303Note(Tone.now());
-      });
+      pianoNote.addEventListener('pointerup', release);
+      pianoNote.addEventListener('pointercancel', release);
+      pianoNote.addEventListener('pointerleave', release);
     });
 
     this.currentOctave = 2;

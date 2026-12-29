@@ -3,9 +3,13 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { AudioGraph } from '../apps/jamBREAKZ/AudioGraph.ts';
 import {
+  SHAPER_SAMPLES,
   TRACK_SHORTS,
   VOICE_RECIPE_NAMES,
+  VOICE_RECIPES,
+  createInitialAppState,
   createInitialTracks,
 } from '../apps/jamBREAKZ/constants.ts';
 import {
@@ -338,4 +342,202 @@ test('JamBREAKZ index.html removes legacy deps and mounts unified JamSessionBrid
     const src = readFileSync(file, 'utf8');
     assert.ok(!src.includes('innerHTML'), `${file} must not use innerHTML`);
   }
+});
+
+test('VOICE_RECIPES stay within moderated harshness bounds across all 12 recipes', () => {
+  assert.equal(Object.keys(VOICE_RECIPES).length, 12);
+  for (const name of VOICE_RECIPE_NAMES) {
+    const r = VOICE_RECIPES[name];
+    assert.ok(r.noiseColor <= 0.85, `${name}.noiseColor ${r.noiseColor} should be <= 0.85`);
+    assert.ok(r.res <= 6.0, `${name}.res ${r.res} should be <= 6.0`);
+    assert.ok(r.modDepth <= 0.75, `${name}.modDepth ${r.modDepth} should be <= 0.75`);
+    assert.ok(r.cutoff <= 6500, `${name}.cutoff ${r.cutoff} should be <= 6500`);
+  }
+
+  assert.equal(VOICE_RECIPES.ch.noiseColor, 0.78);
+  assert.equal(VOICE_RECIPES.ch.cutoff, 6500);
+  assert.equal(VOICE_RECIPES.ch.modDepth, 0.48);
+
+  assert.equal(VOICE_RECIPES.oh.noiseColor, 0.75);
+  assert.equal(VOICE_RECIPES.oh.cutoff, 5600);
+  assert.equal(VOICE_RECIPES.oh.modDepth, 0.52);
+
+  assert.equal(VOICE_RECIPES.clang.res, 5.5);
+  assert.equal(VOICE_RECIPES.clang.modDepth, 0.65);
+  assert.equal(VOICE_RECIPES.clang.noiseColor, 0.7);
+});
+
+test('makeShaperCurve maintains exact zero DC center and odd symmetry', () => {
+  const graph = new AudioGraph({
+    state: createInitialAppState(),
+    tracks: createInitialTracks(),
+  });
+  assert.equal(SHAPER_SAMPLES % 2, 1, 'SHAPER_SAMPLES must be odd for exact zero center');
+  const centerIdx = (SHAPER_SAMPLES - 1) / 2;
+
+  for (const [drive, crush] of [
+    [0, 0],
+    [0.45, 0],
+    [0.7, 0.5],
+    [1.0, 1.0],
+  ]) {
+    const curve = graph.makeShaperCurve(drive, crush);
+    assert.equal(curve.length, SHAPER_SAMPLES);
+    assert.equal(curve[centerIdx], 0, `DC center must be 0 for drive=${drive}, crush=${crush}`);
+    for (let i = 0; i < centerIdx; i++) {
+      assert.ok(
+        Math.abs(curve[i] + curve[SHAPER_SAMPLES - 1 - i]) < 1e-6,
+        `curve must be odd-symmetric at index ${i} for drive=${drive}, crush=${crush}`,
+      );
+    }
+  }
+});
+
+test('resetFillReverbAudio ramps fillVerbDelay.wet back to 0', () => {
+  const graph = new AudioGraph({
+    state: createInitialAppState(),
+    tracks: createInitialTracks(),
+  });
+
+  const calls: Array<{ name: string; target: number; time: number | string }> = [];
+  const makeGainMock = (name: string, initial: number) => ({
+    gain: {
+      value: initial,
+      rampTo(target: number, time: number | string) {
+        this.value = target;
+        calls.push({ name, target, time });
+      },
+    },
+  });
+  const delayWet = {
+    value: 0.5,
+    rampTo(target: number, time: number | string) {
+      this.value = target;
+      calls.push({ name: 'fillVerbDelay.wet', target, time });
+    },
+  };
+
+  const internals = graph as unknown as Record<string, unknown>;
+  internals.fillVerbDelay = { wet: delayWet };
+  internals.fillVerbWet = makeGainMock('fillVerbWet.gain', 0.75);
+  internals.fillVerbDry = makeGainMock('fillVerbDry.gain', 0.7);
+  internals.fillVerbSmallGain = makeGainMock('fillVerbSmallGain.gain', 0.1);
+  internals.fillVerbMedGain = makeGainMock('fillVerbMedGain.gain', 0.4);
+  internals.fillVerbLargeGain = makeGainMock('fillVerbLargeGain.gain', 0.9);
+
+  graph.resetFillReverbAudio();
+
+  assert.equal(delayWet.value, 0);
+  assert.deepEqual(
+    calls.find((c) => c.name === 'fillVerbDelay.wet'),
+    { name: 'fillVerbDelay.wet', target: 0, time: 0.08 },
+  );
+  assert.ok(calls.some((c) => c.name === 'fillVerbWet.gain' && c.target === 0));
+  assert.ok(calls.some((c) => c.name === 'fillVerbDry.gain' && c.target === 1.0));
+});
+
+test('triggerTrackSample chokes active same-track voice and schedules ordered micro-attack fade', () => {
+  const tracks = createInitialTracks();
+  const state = createInitialAppState();
+  const graph = new AudioGraph({ state, tracks });
+
+  const oldChokeEvents: string[] = [];
+  const gainEvents: Array<{ kind: string; value: number; time: number }> = [];
+
+  const prevTone = (globalThis as { Tone?: unknown }).Tone;
+  const mockRawCtx = {
+    currentTime: 1.0,
+    createBufferSource() {
+      return {
+        buffer: null as unknown,
+        playbackRate: { setValueAtTime() {} },
+        onended: null as (() => void) | null,
+        connect() {},
+        disconnect() {},
+        start() {},
+        stop() {},
+      };
+    },
+    createGain() {
+      return {
+        gain: {
+          cancelScheduledValues() {},
+          setTargetAtTime() {},
+          setValueAtTime(v: number, t: number) {
+            gainEvents.push({ kind: 'set', value: v, time: t });
+          },
+          linearRampToValueAtTime(v: number, t: number) {
+            gainEvents.push({ kind: 'lin', value: v, time: t });
+          },
+          exponentialRampToValueAtTime(v: number, t: number) {
+            gainEvents.push({ kind: 'exp', value: v, time: t });
+          },
+        },
+        connect() {},
+        disconnect() {},
+      };
+    },
+  };
+
+  (globalThis as { Tone?: unknown }).Tone = {
+    getContext: () => ({ rawContext: mockRawCtx }),
+  };
+
+  try {
+    const tr = tracks[0];
+    tr.decay = 1.0;
+    tr.buffer = { duration: 0.01 } as AudioBuffer;
+    tr.audioNodes = { nativeInput: {} } as unknown as NonNullable<typeof tr.audioNodes>;
+    tr.activeSource = {
+      src: { stop: (t: number) => oldChokeEvents.push(`stop:${t}`) } as unknown as AudioBufferSourceNode,
+      gainNode: {
+        gain: {
+          cancelScheduledValues: (t: number) => oldChokeEvents.push(`cancel:${t}`),
+          setTargetAtTime: (v: number, t: number, tc: number) =>
+            oldChokeEvents.push(`target:${v}:${t}:${tc}`),
+        },
+      } as unknown as GainNode,
+    };
+
+    graph.triggerTrackSample(0, 1.0, { velocity: 0.85 });
+
+    assert.deepEqual(oldChokeEvents, [
+      'cancel:1',
+      'target:0.0001:1:0.004',
+      'stop:1.02',
+    ]);
+    // Micro-attack starts at 0.0001 and ramps up before fadeStart and end
+    assert.equal(gainEvents[0].kind, 'set');
+    assert.equal(gainEvents[0].value, 0.0001);
+    assert.equal(gainEvents[1].kind, 'lin');
+    assert.equal(gainEvents[1].value, 0.85);
+    assert.ok(gainEvents[1].time > gainEvents[0].time);
+    assert.ok(gainEvents[2].time >= gainEvents[1].time, 'fadeStart must be >= attackEnd');
+    assert.ok(gainEvents[3].time > gainEvents[2].time, 'end must be > fadeStart');
+    assert.equal(gainEvents[3].value, 0.0001);
+  } finally {
+    if (prevTone === undefined) {
+      delete (globalThis as { Tone?: unknown }).Tone;
+    } else {
+      (globalThis as { Tone?: unknown }).Tone = prevTone;
+    }
+  }
+});
+
+test('getNoisePools keeps both pinkPool and bluePool strictly below clipping (|x| < 1.0)', () => {
+  const graph = new AudioGraph({
+    state: createInitialAppState(),
+    tracks: createInitialTracks(),
+  });
+  const { pinkPool, bluePool } = graph.getNoisePools(48000);
+  let pinkPeak = 0;
+  let bluePeak = 0;
+  for (let i = 0; i < pinkPool.length; i++) {
+    const ap = Math.abs(pinkPool[i]);
+    const ab = Math.abs(bluePool[i]);
+    if (ap > pinkPeak) pinkPeak = ap;
+    if (ab > bluePeak) bluePeak = ab;
+  }
+  assert.ok(Number.isFinite(pinkPeak) && pinkPeak > 0 && pinkPeak < 1.0, `pinkPeak=${pinkPeak}`);
+  assert.ok(Number.isFinite(bluePeak) && bluePeak > 0 && bluePeak < 1.0, `bluePeak=${bluePeak}`);
 });

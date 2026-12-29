@@ -7,6 +7,7 @@ import {
   computeScheduledLocalAudioTime,
   computeStepDelaySeconds,
 } from '../apps/shared/clock-scheduler.ts';
+import { AudioGraphBase } from '../apps/shared/audiograph-base.ts';
 import { ParameterCcBridge } from '../apps/shared/param-cc-bridge.ts';
 import { formatLatencyCompMs } from '../apps/shared/jam-tab.ts';
 import {
@@ -703,6 +704,80 @@ test('VisualizerBase leaves inline styles untouched on hidden canvases and syncs
   }
 });
 
+test('AudioGraphBase defaults post-limiter makeupGain to unity and passes Tone.js (note, time, velocity) in onMidiNoteOn', () => {
+  const prevTone = (globalThis as { Tone?: unknown }).Tone;
+  const makeNode = (extra: Record<string, unknown> = {}) => ({
+    connect() {
+      return this;
+    },
+    disconnect() {
+      return this;
+    },
+    toDestination() {
+      return this;
+    },
+    ...extra,
+  });
+
+  (globalThis as { Tone?: unknown }).Tone = {
+    Split: class {
+      constructor() {
+        return makeNode();
+      }
+    },
+    Merge: class {
+      constructor() {
+        return makeNode();
+      }
+    },
+    Compressor: class {
+      threshold: { value: number };
+      ratio: { value: number };
+      constructor(threshold = 0, ratio = 1) {
+        this.threshold = { value: threshold };
+        this.ratio = { value: ratio };
+        Object.assign(this, makeNode());
+      }
+    },
+    Limiter: class {
+      threshold: { value: number };
+      constructor(threshold = 0) {
+        this.threshold = { value: threshold };
+        Object.assign(this, makeNode());
+      }
+    },
+    Gain: class {
+      gain: { value: number };
+      constructor(value = 1) {
+        this.gain = { value };
+        Object.assign(this, makeNode());
+      }
+    },
+  };
+
+  try {
+    const graph = new AudioGraphBase({}, -6, -18, 3);
+    assert.equal(graph.makeupGain.gain.value, 1, 'makeupGain must default to unity (1), never -limiterThreshold');
+    assert.equal((graph.masterLimiter as unknown as { makeup: number }).makeup, 1);
+
+    (graph.masterLimiter as unknown as { makeup: number }).makeup = 1.5;
+    assert.equal(graph.makeupGain.gain.value, 1.5);
+
+    const attackCalls: Array<[string | number, number | undefined, number | undefined]> = [];
+    graph.devices.instruments.lead = makeNode({
+      triggerAttack(note: string | number, time?: number, velocity?: number) {
+        attackCalls.push([note, time, velocity]);
+      },
+    }) as unknown as typeof graph.devices.instruments[string];
+
+    graph.onMidiNoteOn(1, 'C3', 0.72, 1.25);
+    assert.deepEqual(attackCalls, [['C3', 1.25, 0.72]]);
+  } finally {
+    if (prevTone === undefined) delete (globalThis as { Tone?: unknown }).Tone;
+    else (globalThis as { Tone?: unknown }).Tone = prevTone;
+  }
+});
+
 test('keyboard piano helpers map QWERTY keys to MIDI notes and detect editable targets', () => {
   assert.equal(KEYBOARD_PIANO_SEMITONE_BY_CODE.KeyA, 0);
   assert.equal(KEYBOARD_PIANO_SEMITONE_BY_CODE.KeyW, 1);
@@ -979,6 +1054,3 @@ test('KeyboardPianoController works standalone for JamSessionBridge apps with oc
     else (globalThis as { window?: unknown }).window = prevWin;
   }
 });
-
-
-

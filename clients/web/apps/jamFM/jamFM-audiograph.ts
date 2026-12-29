@@ -187,7 +187,7 @@ export const jamFmParameters: JamFMParameters = {
 
   filter: {
     cutoff: {
-      value: 400,
+      value: 1400,
       deviceParameter: 'frequency.value',
       midiControlMapping: 74,
       range: {
@@ -203,7 +203,7 @@ export const jamFmParameters: JamFMParameters = {
       optionNames: ['LP', 'HP'],
     },
     resonance: {
-      value: 7,
+      value: 2.0,
       deviceParameter: 'Q.value',
       midiControlMapping: 71,
       range: {
@@ -221,7 +221,7 @@ export const jamFmParameters: JamFMParameters = {
 
   filterLfo: {
     amount: {
-      value: 0.5,
+      value: 0.15,
       deviceParameter: 'amplitude.value',
       range: {
         min: 0,
@@ -273,7 +273,7 @@ export const jamFmParameters: JamFMParameters = {
       },
     },
     feedback: {
-      value: 0.5,
+      value: 0.2,
       deviceParameter: 'feedback.value',
       range: {
         min: 0,
@@ -283,15 +283,15 @@ export const jamFmParameters: JamFMParameters = {
       },
     },
     depth: {
-      value: 0.5,
+      value: 0.35,
       deviceParameter: 'depth',
       range: {
         min: 0,
-        max: 5,
+        max: 1,
       },
     },
     dryWet: {
-      value: 0.5,
+      value: 0.28,
       deviceParameter: 'wet.value',
       midiControlMapping: 13,
       range: {
@@ -305,7 +305,7 @@ export const jamFmParameters: JamFMParameters = {
 
   delay: {
     feedback: {
-      value: 0.5,
+      value: 0.35,
       deviceParameter: 'feedback.value',
       range: {
         min: 0,
@@ -315,9 +315,8 @@ export const jamFmParameters: JamFMParameters = {
       },
     },
     dryWet: {
-      value: 0.5,
+      value: 0.25,
       deviceParameter: 'wet.value',
-      midiControlMapping: 13,
       range: {
         min: 0,
         max: 1,
@@ -335,7 +334,7 @@ export const jamFmParameters: JamFMParameters = {
 
   reverb: {
     preDelay: {
-      value: 0,
+      value: 0.012,
       deviceParameter: 'preDelay',
       range: {
         min: 0,
@@ -345,7 +344,7 @@ export const jamFmParameters: JamFMParameters = {
       },
     },
     decay: {
-      value: 0.25,
+      value: 0.85,
       deviceParameter: 'decay',
       range: {
         min: 0.001,
@@ -355,7 +354,7 @@ export const jamFmParameters: JamFMParameters = {
       },
     },
     dryWet: {
-      value: 0.5,
+      value: 0.25,
       deviceParameter: 'wet.value',
       midiControlMapping: 91,
       range: {
@@ -368,6 +367,12 @@ export const jamFmParameters: JamFMParameters = {
   },
 };
 
+export function scaleFilterResonance(uiResonance: number, rolloff: number): number {
+  const clamped = Math.max(1, Math.min(20, uiResonance));
+  const factor = rolloff === -24 ? 0.5 : 0.65;
+  return 1 + (clamped - 1) * factor;
+}
+
 export class JamFMAudioGraph extends AudioGraphBase {
   fmParams: JamFMParameters;
 
@@ -375,12 +380,13 @@ export class JamFMAudioGraph extends AudioGraphBase {
   readonly filter: JamFMToneFilterNode;
   readonly filterLfo: JamFMToneLFONode;
   readonly distortion: JamFMToneDistortionNode;
+  readonly warmthFilter: JamFMToneFilterNode;
   readonly chorus: JamFMToneChorusNode;
   readonly delay: JamFMTonePingPongDelayNode;
   readonly reverb: JamFMToneReverbNode;
 
   constructor() {
-    super(jamFmParameters);
+    super(jamFmParameters, -1.5, -18, 3);
     this.fmParams = jamFmParameters;
 
     this.synth = new Tone.FMSynth({
@@ -401,34 +407,43 @@ export class JamFMAudioGraph extends AudioGraphBase {
     });
     this.devices.instruments.synth = this.synth as unknown as AudioDeviceLike;
 
+    const initialRolloff = Number(this.fmParams.filter.rolloff.value) === -24 ? -24 : -12;
     this.filter = new Tone.Filter({
       frequency: this.fmParams.filter.cutoff.value,
-      Q: this.fmParams.filter.resonance.value,
+      Q: scaleFilterResonance(this.fmParams.filter.resonance.value, initialRolloff),
       type: this.fmParams.filter.type.value,
-      rolloff: Number(this.fmParams.filter.rolloff.value),
+      rolloff: initialRolloff,
     });
     this.devices.modules.filter = this.filter as unknown as AudioDeviceLike;
 
-    this.filterLfo = new Tone.LFO(
-      this.fmParams.filterLfo.rate.value,
-      this.fmParams.filter.cutoff.range.min,
-      this.fmParams.filter.cutoff.range.max,
-    );
+    // Connect bipolar LFO to filter.detune (cents) rather than filter.frequency:
+    // Tone.js sets frequency.overridden = true and zeroes native AudioParam.value
+    // whenever a signal connects to filter.frequency, silencing cutoff at amount=0.
+    this.filterLfo = new Tone.LFO(this.fmParams.filterLfo.rate.value, -1200, 1200);
     this.filterLfo.amplitude.value = this.fmParams.filterLfo.amount.value;
-    this.filterLfo.connect(this.filter.frequency);
+    if (this.filter.detune) {
+      this.filterLfo.connect(this.filter.detune);
+    }
     this.filterLfo.start();
     this.devices.modules.filterLfo = this.filterLfo as unknown as AudioDeviceLike;
 
     this.distortion = new Tone.Distortion({
       distortion: this.fmParams.distortion.distortion.value,
       wet: this.fmParams.distortion.dryWet.value,
+      oversample: '2x',
     });
     this.devices.effects.distortion = this.distortion as unknown as AudioDeviceLike;
 
+    this.warmthFilter = new Tone.Filter({
+      frequency: 10500,
+      type: 'lowpass',
+      rolloff: -12,
+    });
+
     this.chorus = new Tone.Chorus({
       frequency: this.fmParams.chorus.rate.value,
-      depth: this.fmParams.chorus.depth.value,
-      feedback: this.fmParams.chorus.feedback.value,
+      depth: Math.max(0, Math.min(1, this.fmParams.chorus.depth.value)),
+      feedback: Math.max(0, Math.min(0.75, this.fmParams.chorus.feedback.value)),
       wet: this.fmParams.chorus.dryWet.value,
     });
     this.chorus.start();
@@ -436,7 +451,7 @@ export class JamFMAudioGraph extends AudioGraphBase {
 
     this.delay = new Tone.PingPongDelay({
       delayTime: this.fmParams.delay.time.value,
-      feedback: this.fmParams.delay.feedback.value,
+      feedback: Math.max(0, Math.min(0.9, this.fmParams.delay.feedback.value)),
       wet: this.fmParams.delay.dryWet.value,
     });
     this.devices.effects.delay = this.delay as unknown as AudioDeviceLike;
@@ -451,6 +466,7 @@ export class JamFMAudioGraph extends AudioGraphBase {
     this.synth.chain(
       this.filter,
       this.distortion,
+      this.warmthFilter,
       this.chorus,
       this.delay,
       this.reverb,
@@ -470,14 +486,78 @@ export class JamFMAudioGraph extends AudioGraphBase {
     if (deviceName === 'filter' && parameterName === 'rolloff') {
       const numeric = Number(parameterValue);
       const rolloff = numeric === -24 ? -24 : -12;
+      const filterDevice = this.getDeviceByName(deviceName);
       AudioGraphBase.updateDeviceParameter(
-        this.getDeviceByName(deviceName),
+        filterDevice,
         this.params[deviceName][parameterName].deviceParameter,
         rolloff,
       );
       this.params[deviceName][parameterName].value = String(rolloff);
+      AudioGraphBase.updateDeviceParameter(
+        filterDevice,
+        this.fmParams.filter.resonance.deviceParameter,
+        scaleFilterResonance(this.fmParams.filter.resonance.value, rolloff),
+      );
       return;
     }
+
+    if (deviceName === 'filter' && parameterName === 'resonance') {
+      const numeric = Number(parameterValue);
+      const uiQ = Number.isFinite(numeric)
+        ? Math.max(1, Math.min(20, numeric))
+        : this.fmParams.filter.resonance.value;
+      const rolloff = Number(this.fmParams.filter.rolloff.value) === -24 ? -24 : -12;
+      AudioGraphBase.updateDeviceParameter(
+        this.getDeviceByName(deviceName),
+        this.params[deviceName][parameterName].deviceParameter,
+        scaleFilterResonance(uiQ, rolloff),
+      );
+      this.params[deviceName][parameterName].value = uiQ;
+      return;
+    }
+
+    if (deviceName === 'chorus' && parameterName === 'feedback') {
+      const numeric = Number(parameterValue);
+      const uiVal = Number.isFinite(numeric)
+        ? Math.max(0, Math.min(1, numeric))
+        : this.fmParams.chorus.feedback.value;
+      AudioGraphBase.updateDeviceParameter(
+        this.getDeviceByName(deviceName),
+        this.params[deviceName][parameterName].deviceParameter,
+        Math.min(0.75, uiVal),
+      );
+      this.params[deviceName][parameterName].value = uiVal;
+      return;
+    }
+
+    if (deviceName === 'chorus' && parameterName === 'depth') {
+      const numeric = Number(parameterValue);
+      const safeDepth = Number.isFinite(numeric)
+        ? Math.max(0, Math.min(1, numeric))
+        : this.fmParams.chorus.depth.value;
+      AudioGraphBase.updateDeviceParameter(
+        this.getDeviceByName(deviceName),
+        this.params[deviceName][parameterName].deviceParameter,
+        safeDepth,
+      );
+      this.params[deviceName][parameterName].value = safeDepth;
+      return;
+    }
+
+    if (deviceName === 'delay' && parameterName === 'feedback') {
+      const numeric = Number(parameterValue);
+      const uiVal = Number.isFinite(numeric)
+        ? Math.max(0, Math.min(0.95, numeric))
+        : this.fmParams.delay.feedback.value;
+      AudioGraphBase.updateDeviceParameter(
+        this.getDeviceByName(deviceName),
+        this.params[deviceName][parameterName].deviceParameter,
+        Math.min(0.9, uiVal),
+      );
+      this.params[deviceName][parameterName].value = uiVal;
+      return;
+    }
+
     super.updateDeviceParameterValue(deviceName, parameterName, parameterValue);
   }
 
@@ -489,15 +569,20 @@ export class JamFMAudioGraph extends AudioGraphBase {
     time: number,
   ): void {
     this.synth.portamento = slide ? 0.08 : 0;
-    this.synth.triggerAttackRelease(note, duration, time, velocity);
+    const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+    const safeVelocity = Number.isFinite(velocity) ? Math.max(0, Math.min(1, velocity)) : 0.8;
+    this.synth.triggerAttackRelease(note, duration, safeTime, safeVelocity);
   }
 
   startNote(note: string | number, velocity: number, time: number, slide = false): void {
     this.synth.portamento = slide ? 0.08 : 0;
-    this.synth.triggerAttack(note, time, velocity);
+    const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+    const safeVelocity = Number.isFinite(velocity) ? Math.max(0, Math.min(1, velocity)) : 0.8;
+    this.synth.triggerAttack(note, safeTime, safeVelocity);
   }
 
   stopNote(time: number): void {
-    this.synth.triggerRelease(time);
+    const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+    this.synth.triggerRelease(safeTime);
   }
 }

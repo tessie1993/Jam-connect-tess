@@ -65,8 +65,8 @@ export class AudioGraphBase {
     this.devices.effects.limiter = this.masterLimiter;
     this.masterCompressor.connect(this.masterLimiter);
 
-    const makeupGainLevel = limiterThreshold !== 0 ? -limiterThreshold : 1;
-    this.makeupGain = new Tone.Gain(makeupGainLevel);
+    // Default to unity linear gain post-limiter; never treat limiterThreshold (dB) as a linear multiplier.
+    this.makeupGain = new Tone.Gain(1);
     Object.defineProperty(this.masterLimiter, 'makeup', {
       get: () => this.makeupGain.gain.value,
       set: (val: number) => {
@@ -286,7 +286,7 @@ export class AudioGraphBase {
 
   onMidiNoteOn(channel: number, note: string | number, velocity: number, time?: number): void {
     const instrument = this.getInstrumentByMidiChannel(channel);
-    instrument?.triggerAttack?.(note, velocity, time);
+    instrument?.triggerAttack?.(note, time, velocity);
   }
 
   onMidiNoteOff(channel: number, note: string | number, time?: number): void {

@@ -119,7 +119,7 @@ export const parameters: Jam303Parameters = {
       },
     },
     resonance: {
-      value: 7,
+      value: 4.8,
       deviceParameter: 'filter.Q.value',
       midiControlMapping: 71,
       range: {
@@ -251,13 +251,13 @@ export const parameters: Jam303Parameters = {
 
   distortion: {
     oversample: {
-      value: 'none',
+      value: '2x',
       deviceParameter: 'oversample',
       options: ['none', '2x', '4x'],
       optionNames: ['none', '2x', '4x'],
     },
     drive: {
-      value: 0.35,
+      value: 0.24,
       deviceParameter: 'distortion',
       midiControlMapping: 77,
       range: {
@@ -268,7 +268,7 @@ export const parameters: Jam303Parameters = {
       },
     },
     dryWet: {
-      value: 0.6,
+      value: 0.45,
       deviceParameter: 'wet.value',
       range: {
         min: 0,
@@ -281,7 +281,7 @@ export const parameters: Jam303Parameters = {
 
   compressor: {
     threshold: {
-      value: 0,
+      value: -18,
       deviceParameter: 'threshold.value',
       range: {
         min: -90,
@@ -290,7 +290,7 @@ export const parameters: Jam303Parameters = {
       },
     },
     knee: {
-      value: 0,
+      value: 12,
       deviceParameter: 'knee.value',
       range: {
         min: 0,
@@ -298,7 +298,7 @@ export const parameters: Jam303Parameters = {
       },
     },
     ratio: {
-      value: 1,
+      value: 3,
       deviceParameter: 'ratio.value',
       range: {
         min: 1,
@@ -306,7 +306,7 @@ export const parameters: Jam303Parameters = {
       },
     },
     attack: {
-      value: 1,
+      value: 0.015,
       deviceParameter: 'attack.value',
       range: {
         min: 0,
@@ -316,7 +316,7 @@ export const parameters: Jam303Parameters = {
       },
     },
     release: {
-      value: 1,
+      value: 0.15,
       deviceParameter: 'release.value',
       range: {
         min: 0,
@@ -329,7 +329,7 @@ export const parameters: Jam303Parameters = {
 
   limiter: {
     threshold: {
-      value: -1,
+      value: -1.5,
       deviceParameter: 'threshold.value',
       range: {
         min: -30,
@@ -338,7 +338,7 @@ export const parameters: Jam303Parameters = {
       },
     },
     makeup: {
-      value: 2,
+      value: 1,
       deviceParameter: 'makeup',
       range: {
         min: 1,

@@ -80,7 +80,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 1,
+      value: 0.22,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -137,7 +137,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 0.8391,
+      value: 0.25,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -155,8 +155,8 @@ export const parameters: Jam909Parameters = {
       },
     },
     decay: {
-      value: 0.01566,
-      deviceParameter: 'bodySynth.envelope.decay',
+      value: 0.16,
+      deviceParameter: 'decay',
       range: {
         min: 0.01,
         max: 0.5,
@@ -186,7 +186,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 0.3628,
+      value: 0.15,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -226,7 +226,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 1,
+      value: 0.2,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -274,7 +274,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 0.5477,
+      value: 0.18,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -322,7 +322,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 0.5652,
+      value: 0.18,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -370,7 +370,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 0.4725,
+      value: 0.08,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -419,7 +419,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 0.5177,
+      value: 0.08,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -432,7 +432,7 @@ export const parameters: Jam909Parameters = {
       deviceParameter: 'reverb',
       range: {
         min: 0,
-        max: 5,
+        max: 1,
         displayValueMultiplier: 100,
       },
     },
@@ -468,7 +468,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 0.6286,
+      value: 0.15,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -517,7 +517,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     drive: {
-      value: 0.6757,
+      value: 0.08,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -580,7 +580,7 @@ export const parameters: Jam909Parameters = {
 
   distortion: {
     distortion: {
-      value: 0.5518,
+      value: 0.25,
       deviceParameter: 'distortion',
       range: {
         min: 0,
@@ -590,7 +590,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     oversample: {
-      value: '4x',
+      value: '2x',
       deviceParameter: 'oversample',
       options: ['none', '2x', '4x'],
       optionNames: ['none', '2x', '4x'],
@@ -599,7 +599,7 @@ export const parameters: Jam909Parameters = {
 
   compressor: {
     threshold: {
-      value: -50.32,
+      value: -22,
       deviceParameter: 'threshold.value',
       range: {
         min: -90,
@@ -608,7 +608,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     knee: {
-      value: 23.39,
+      value: 18,
       deviceParameter: 'knee.value',
       range: {
         min: 0,
@@ -616,7 +616,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     ratio: {
-      value: 10.51,
+      value: 3.5,
       deviceParameter: 'ratio.value',
       range: {
         min: 1,
@@ -624,7 +624,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     attack: {
-      value: 0.02987,
+      value: 0.02,
       deviceParameter: 'attack.value',
       range: {
         min: 0,
@@ -634,7 +634,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     release: {
-      value: 0.07396,
+      value: 0.1,
       deviceParameter: 'release.value',
       range: {
         min: 0,
@@ -647,7 +647,7 @@ export const parameters: Jam909Parameters = {
 
   limiter: {
     threshold: {
-      value: -20.19,
+      value: -1.5,
       deviceParameter: 'threshold.value',
       range: {
         min: -30,

@@ -100,6 +100,8 @@ interface ToneAudioBufferLike {
 interface TonePlayerNode extends ToneDisposableNode {
   buffer: ToneAudioBufferLike;
   loaded: boolean;
+  fadeOut?: number;
+  state?: string;
   start(
     time?: number | string,
     offset?: number | string,

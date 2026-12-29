@@ -36,6 +36,7 @@ interface JamFMToneFMSynthNode extends JamFMToneChainableAudioNode {
 
 interface JamFMToneFilterNode extends ToneAudioNodeLike {
   frequency: JamFMToneParamNode;
+  detune?: JamFMToneParamNode;
   Q: JamFMToneParamNode;
   type: string;
   rolloff: number;
@@ -50,6 +51,7 @@ interface JamFMToneLFONode extends ToneAudioNodeLike {
 
 interface JamFMToneDistortionNode extends ToneAudioNodeLike {
   distortion: number;
+  oversample?: 'none' | '2x' | '4x';
   wet: JamFMToneParamNode;
 }
 
@@ -77,7 +79,11 @@ interface ToneGlobal {
   FMSynth: new (options?: Record<string, unknown>) => JamFMToneFMSynthNode;
   Filter: new (options?: Record<string, unknown>) => JamFMToneFilterNode;
   LFO: new (frequency?: string | number, min?: number, max?: number) => JamFMToneLFONode;
-  Distortion: new (options?: { distortion?: number; wet?: number }) => JamFMToneDistortionNode;
+  Distortion: new (options?: {
+    distortion?: number;
+    wet?: number;
+    oversample?: 'none' | '2x' | '4x';
+  }) => JamFMToneDistortionNode;
   Chorus: new (options?: {
     frequency?: number | string;
     depth?: number;
