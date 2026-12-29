@@ -9,6 +9,7 @@ export class TR909Snare {
   bodySynth: ToneSynthLike;
   noiseSynth: ToneNoiseSynthLike;
   filter: ToneFilterNode;
+  highCut: ToneFilterNode;
   output: ToneChannelNode;
 
   note?: string;
@@ -22,7 +23,7 @@ export class TR909Snare {
       octaves: 3,
       oscillator: { type: 'triangle' },
       envelope: {
-        attack: 0.001,
+        attack: 0.0022,
         decay: 0.18,
         sustain: 0,
         release: 0.1,
@@ -33,7 +34,7 @@ export class TR909Snare {
     this.noiseSynth = new Tone.NoiseSynth({
       noise: { type: 'pink' },
       envelope: {
-        attack: 0.001,
+        attack: 0.0022,
         decay: 0.15,
         sustain: 0,
         release: 0.1,
@@ -42,8 +43,15 @@ export class TR909Snare {
 
     // Filter to shape the snare noise (typical 909)
     this.filter = new Tone.Filter({
-      frequency: 2500,
+      frequency: 1850,
       type: 'highpass',
+    });
+
+    // High-cut lowpass to tame harsh wire fizz
+    this.highCut = new Tone.Filter({
+      frequency: 9200,
+      type: 'lowpass',
+      rolloff: -12,
     });
 
     // Master channel for balancing snare output
@@ -55,7 +63,8 @@ export class TR909Snare {
     // Routing
     this.bodySynth.connect(this.output);
     this.noiseSynth.connect(this.filter);
-    this.filter.connect(this.output);
+    this.filter.connect(this.highCut);
+    this.highCut.connect(this.output);
   }
 
   get name(): string {
@@ -136,6 +145,7 @@ export class TR909Snare {
     this.bodySynth.dispose();
     this.noiseSynth.dispose();
     this.filter.dispose();
+    this.highCut.dispose();
     this.output.dispose();
   }
 }

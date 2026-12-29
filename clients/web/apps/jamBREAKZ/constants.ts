@@ -2,7 +2,11 @@
  * JamBREAKZ // Static Data, Presets, State Factories & Math Helpers
  */
 
-import type { JamBreakzGainNode, JamBreakzWaveShaperNode } from './jambreakz-tone.d.ts';
+import type {
+  JamBreakzFilterNode,
+  JamBreakzGainNode,
+  JamBreakzWaveShaperNode,
+} from './jambreakz-tone.d.ts';
 
 export const MAX_STEPS = 16;
 export const SHAPER_SAMPLES = 1025; // Odd sample count guarantees exact 0.0 center (zero DC offset)
@@ -77,6 +81,7 @@ export interface JamBreakzAudioNodes {
   nativeInput: GainNode;
   input: JamBreakzGainNode;
   shaper: JamBreakzWaveShaperNode;
+  shaperFilter: JamBreakzFilterNode;
   vol: JamBreakzGainNode;
   delaySend: JamBreakzGainNode;
   reverbSend: JamBreakzGainNode;
@@ -224,18 +229,18 @@ export const VOICE_RECIPES: Record<JamBreakzRecipeName, JamBreakzVoiceParams> = 
   },
   ch: {
     pitch: 620, wave: 0.95, bendAmt: 0.2, bendDec: 0.015, ampDec: 0.04,
-    noiseLvl: 0.95, noiseColor: 0.96, noiseDec: 0.055, click: 0.5,
-    cutoff: 7800, res: 2.0, modDepth: 0.65, filterMode: 'highpass',
+    noiseLvl: 0.95, noiseColor: 0.78, noiseDec: 0.055, click: 0.5,
+    cutoff: 6500, res: 2.0, modDepth: 0.48, filterMode: 'highpass',
   },
   oh: {
     pitch: 540, wave: 0.92, bendAmt: 0.15, bendDec: 0.02, ampDec: 0.16,
-    noiseLvl: 0.95, noiseColor: 0.92, noiseDec: 0.34, click: 0.35,
-    cutoff: 6400, res: 2.4, modDepth: 0.72, filterMode: 'highpass',
+    noiseLvl: 0.95, noiseColor: 0.75, noiseDec: 0.34, click: 0.35,
+    cutoff: 5600, res: 2.4, modDepth: 0.52, filterMode: 'highpass',
   },
   perc: {
     pitch: 145, wave: 0.65, bendAmt: 2.8, bendDec: 0.08, ampDec: 0.22,
     noiseLvl: 0.22, noiseColor: 0.5, noiseDec: 0.08, click: 0.7,
-    cutoff: 2600, res: 6.5, modDepth: 0.48, filterMode: 'bandpass',
+    cutoff: 2600, res: 5.2, modDepth: 0.48, filterMode: 'bandpass',
   },
   sub808: {
     pitch: 43, wave: 0.06, bendAmt: 3.2, bendDec: 0.042, ampDec: 0.72,
@@ -254,8 +259,8 @@ export const VOICE_RECIPES: Record<JamBreakzRecipeName, JamBreakzVoiceParams> = 
   },
   clang: {
     pitch: 390, wave: 0.88, bendAmt: 0.45, bendDec: 0.04, ampDec: 0.32,
-    noiseLvl: 0.38, noiseColor: 0.88, noiseDec: 0.16, click: 0.62,
-    cutoff: 4600, res: 8.2, modDepth: 0.92, filterMode: 'bandpass',
+    noiseLvl: 0.38, noiseColor: 0.7, noiseDec: 0.16, click: 0.62,
+    cutoff: 4600, res: 5.5, modDepth: 0.65, filterMode: 'bandpass',
   },
   zap: {
     pitch: 92, wave: 0.42, bendAmt: 7.4, bendDec: 0.16, ampDec: 0.28,
@@ -264,8 +269,8 @@ export const VOICE_RECIPES: Record<JamBreakzRecipeName, JamBreakzVoiceParams> = 
   },
   ride: {
     pitch: 740, wave: 0.98, bendAmt: 0.08, bendDec: 0.02, ampDec: 0.44,
-    noiseLvl: 0.82, noiseColor: 0.98, noiseDec: 0.52, click: 0.48,
-    cutoff: 7200, res: 3.6, modDepth: 0.88, filterMode: 'highpass',
+    noiseLvl: 0.82, noiseColor: 0.78, noiseDec: 0.52, click: 0.48,
+    cutoff: 6200, res: 2.8, modDepth: 0.62, filterMode: 'highpass',
   },
 };
 

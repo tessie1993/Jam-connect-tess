@@ -14,7 +14,11 @@ import {
   noteNameToMidi,
   type JamFMStep,
 } from '../apps/jamFM/jamfm-codec.ts';
-import { jamFmParameters } from '../apps/jamFM/jamFM-audiograph.ts';
+import {
+  JamFMAudioGraph,
+  jamFmParameters,
+  scaleFilterResonance,
+} from '../apps/jamFM/jamFM-audiograph.ts';
 import { MAX_CC_SLOTS, ParameterCcBridge } from '../apps/shared/param-cc-bridge.ts';
 
 test('jam-fm.full.v1 codec round-trips 16 steps with duration, velocity, flags, and swing', () => {
@@ -280,4 +284,323 @@ test('ParameterCcBridge preserves JamFM hardware CCs, stays <= 128, and clamps e
     parameterId: 'delay.time',
     value: '8n.',
   });
+});
+
+test('jamFmParameters fixes chorus.depth range, duplicate CC 13, and warm defaults', () => {
+  assert.deepEqual(
+    { min: jamFmParameters.chorus.depth.range.min, max: jamFmParameters.chorus.depth.range.max },
+    { min: 0, max: 1 },
+  );
+  assert.equal(jamFmParameters.chorus.depth.value, 0.35);
+
+  // Verify no duplicate midiControlMapping values across jamFmParameters
+  const seenMappings = new Map<number, string>();
+  for (const [deviceName, deviceParams] of Object.entries(jamFmParameters)) {
+    for (const [paramName, paramDef] of Object.entries(deviceParams)) {
+      const mapping = paramDef.midiControlMapping;
+      if (mapping !== undefined) {
+        const paramId = `${deviceName}.${paramName}`;
+        assert.ok(
+          !seenMappings.has(mapping),
+          `Duplicate midiControlMapping ${mapping} on ${seenMappings.get(mapping)} and ${paramId}`,
+        );
+        seenMappings.set(mapping, paramId);
+      }
+    }
+  }
+  assert.equal(jamFmParameters.chorus.dryWet.midiControlMapping, 13);
+  assert.equal(jamFmParameters.delay.dryWet.midiControlMapping, undefined);
+
+  assert.equal(jamFmParameters.filter.cutoff.value, 1400);
+  assert.equal(jamFmParameters.filter.resonance.value, 2.0);
+  assert.equal(jamFmParameters.filterLfo.amount.value, 0.15);
+  assert.equal(jamFmParameters.chorus.feedback.value, 0.2);
+  assert.equal(jamFmParameters.chorus.dryWet.value, 0.28);
+  assert.equal(jamFmParameters.delay.feedback.value, 0.35);
+  assert.equal(jamFmParameters.delay.dryWet.value, 0.25);
+  assert.equal(jamFmParameters.reverb.preDelay.value, 0.012);
+  assert.equal(jamFmParameters.reverb.decay.value, 0.85);
+  assert.equal(jamFmParameters.reverb.dryWet.value, 0.25);
+});
+
+test('JamFMAudioGraph wires zero-centered filterLfo, 2x distortion, warmthFilter, master bus caps, and parameter clamping', () => {
+  const globalAny = globalThis as unknown as { Tone?: unknown };
+  const prevTone = globalAny.Tone;
+
+  const savedParams = {
+    resonance: jamFmParameters.filter.resonance.value,
+    rolloff: jamFmParameters.filter.rolloff.value,
+    chorusFeedback: jamFmParameters.chorus.feedback.value,
+    chorusDepth: jamFmParameters.chorus.depth.value,
+    delayFeedback: jamFmParameters.delay.feedback.value,
+  };
+
+  let compressorArgs: unknown[] = [];
+  let limiterArgs: unknown[] = [];
+  let lfoArgs: unknown[] = [];
+  let lfoConnectedTo: unknown = null;
+  let lfoStarted = false;
+  let chorusStarted = false;
+  let chainNodes: unknown[] = [];
+  const filterConfigs: Array<Record<string, unknown>> = [];
+  let distortionOptions: Record<string, unknown> | undefined;
+  const triggerCalls: Array<{ method: string; args: unknown[] }> = [];
+
+  class MockNode {
+    connect(_dest: unknown): this {
+      return this;
+    }
+    toDestination(): this {
+      return this;
+    }
+  }
+
+  class MockSplit extends MockNode {
+    constructor(_channels?: number) {
+      super();
+    }
+  }
+
+  class MockMerge extends MockNode {}
+
+  class MockGain extends MockNode {
+    gain: { value: number };
+    constructor(val = 1) {
+      super();
+      this.gain = { value: val };
+    }
+  }
+
+  class MockCompressor extends MockNode {
+    constructor(threshold?: number, ratio?: number) {
+      super();
+      compressorArgs = [threshold, ratio];
+    }
+  }
+
+  class MockLimiter extends MockNode {
+    constructor(threshold?: number) {
+      super();
+      limiterArgs = [threshold];
+    }
+  }
+
+  class MockFMSynth extends MockNode {
+    harmonicity = { value: 1 };
+    modulationIndex = { value: 0 };
+    envelope = { attack: 0.2, decay: 0.5, sustain: 0.5, release: 0.5 };
+    modulationEnvelope = { attack: 0.2, decay: 0.5, sustain: 0.5, release: 0.5 };
+    portamento = 0;
+    constructor(_options?: Record<string, unknown>) {
+      super();
+    }
+    chain(...nodes: unknown[]): this {
+      chainNodes = nodes;
+      return this;
+    }
+    triggerAttackRelease(...args: unknown[]): void {
+      triggerCalls.push({ method: 'triggerAttackRelease', args });
+    }
+    triggerAttack(...args: unknown[]): void {
+      triggerCalls.push({ method: 'triggerAttack', args });
+    }
+    triggerRelease(...args: unknown[]): void {
+      triggerCalls.push({ method: 'triggerRelease', args });
+    }
+  }
+
+  class MockFilter extends MockNode {
+    frequency: { value: number };
+    detune: { value: number };
+    Q: { value: number };
+    type: string;
+    rolloff: number;
+    constructor(options: Record<string, unknown> = {}) {
+      super();
+      filterConfigs.push(options);
+      this.frequency = { value: Number(options.frequency ?? 350) };
+      this.detune = { value: Number(options.detune ?? 0) };
+      this.Q = { value: Number(options.Q ?? 1) };
+      this.type = String(options.type ?? 'lowpass');
+      this.rolloff = Number(options.rolloff ?? -12);
+    }
+  }
+
+  class MockLFO extends MockNode {
+    frequency: { value: string | number };
+    amplitude = { value: 1 };
+    min: number;
+    max: number;
+    constructor(freq: string | number, min: number, max: number) {
+      super();
+      lfoArgs = [freq, min, max];
+      this.frequency = { value: freq };
+      this.min = min;
+      this.max = max;
+    }
+    override connect(dest: unknown): this {
+      lfoConnectedTo = dest;
+      return this;
+    }
+    start(): this {
+      lfoStarted = true;
+      return this;
+    }
+    stop(): this {
+      return this;
+    }
+  }
+
+  class MockDistortion extends MockNode {
+    distortion: number;
+    oversample: 'none' | '2x' | '4x';
+    wet: { value: number };
+    constructor(options: { distortion?: number; wet?: number; oversample?: 'none' | '2x' | '4x' } = {}) {
+      super();
+      distortionOptions = options;
+      this.distortion = options.distortion ?? 0.4;
+      this.oversample = options.oversample ?? 'none';
+      this.wet = { value: options.wet ?? 1 };
+    }
+  }
+
+  class MockChorus extends MockNode {
+    frequency: { value: number | string };
+    feedback: { value: number };
+    depth: number;
+    wet: { value: number };
+    constructor(options: { frequency?: number | string; depth?: number; feedback?: number; wet?: number } = {}) {
+      super();
+      this.frequency = { value: options.frequency ?? 1.5 };
+      this.depth = options.depth ?? 0.7;
+      this.feedback = { value: options.feedback ?? 0 };
+      this.wet = { value: options.wet ?? 1 };
+    }
+    start(): this {
+      chorusStarted = true;
+      return this;
+    }
+  }
+
+  class MockPingPongDelay extends MockNode {
+    delayTime: { value: string | number };
+    feedback: { value: number };
+    wet: { value: number };
+    constructor(options: { delayTime?: string | number; feedback?: number; wet?: number } = {}) {
+      super();
+      this.delayTime = { value: options.delayTime ?? '8n' };
+      this.feedback = { value: options.feedback ?? 0 };
+      this.wet = { value: options.wet ?? 1 };
+    }
+  }
+
+  class MockReverb extends MockNode {
+    preDelay: number;
+    decay: number;
+    wet: { value: number };
+    constructor(options: { preDelay?: number; decay?: number; wet?: number } = {}) {
+      super();
+      this.preDelay = options.preDelay ?? 0.01;
+      this.decay = options.decay ?? 1.5;
+      this.wet = { value: options.wet ?? 1 };
+    }
+  }
+
+  globalAny.Tone = {
+    Split: MockSplit,
+    Merge: MockMerge,
+    Gain: MockGain,
+    Compressor: MockCompressor,
+    Limiter: MockLimiter,
+    FMSynth: MockFMSynth,
+    Filter: MockFilter,
+    LFO: MockLFO,
+    Distortion: MockDistortion,
+    Chorus: MockChorus,
+    PingPongDelay: MockPingPongDelay,
+    Reverb: MockReverb,
+  };
+
+  try {
+    const graph = new JamFMAudioGraph();
+
+    // Master bus safety: super(jamFmParameters, -1.5, -18, 3)
+    assert.deepEqual(limiterArgs, [-1.5]);
+    assert.deepEqual(compressorArgs, [-18, 3]);
+
+    // Zero-centered bipolar filterLfo routed to filter.detune (cents) so filter.frequency is never overridden
+    assert.deepEqual(lfoArgs, ['2n.', -1200, 1200]);
+    assert.equal(graph.filterLfo.amplitude.value, 0.15);
+    assert.equal(lfoConnectedTo, graph.filter.detune);
+    assert.equal(lfoStarted, true);
+    assert.equal(chorusStarted, true);
+
+    // Distortion 2x oversampling
+    assert.equal(distortionOptions?.oversample, '2x');
+    assert.equal(graph.distortion.oversample, '2x');
+
+    // Post-distortion warmthFilter inserted between distortion and chorus
+    assert.equal(filterConfigs.length, 2);
+    assert.equal(graph.warmthFilter.frequency.value, 10500);
+    assert.equal(graph.warmthFilter.type, 'lowpass');
+    assert.equal(graph.warmthFilter.rolloff, -12);
+    assert.deepEqual(chainNodes, [
+      graph.filter,
+      graph.distortion,
+      graph.warmthFilter,
+      graph.chorus,
+      graph.delay,
+      graph.reverb,
+      graph.groupBus,
+    ]);
+
+    // Initial scaled filter Q (UI 2.0 at -12 dB/oct -> 1 + 1 * 0.65 = 1.65)
+    assert.equal(graph.filter.Q.value, scaleFilterResonance(2.0, -12));
+    assert.equal(graph.filter.frequency.value, 1400);
+
+    // Resonance scaling on -12 and -24 rolloff preserves UI value
+    graph.updateDeviceParameterValue('filter', 'resonance', 20);
+    assert.equal(jamFmParameters.filter.resonance.value, 20);
+    assert.ok(Math.abs(Number(graph.filter.Q.value) - 13.35) < 1e-9);
+
+    graph.updateDeviceParameterValue('filter', 'rolloff', '-24');
+    assert.equal(graph.filter.rolloff, -24);
+    assert.equal(jamFmParameters.filter.rolloff.value, '-24');
+    assert.equal(jamFmParameters.filter.resonance.value, 20);
+    assert.ok(Math.abs(Number(graph.filter.Q.value) - 10.5) < 1e-9);
+
+    // Feedback and depth caps
+    graph.updateDeviceParameterValue('chorus', 'feedback', 0.95);
+    assert.equal(graph.chorus.feedback.value, 0.75);
+    assert.equal(jamFmParameters.chorus.feedback.value, 0.95);
+
+    graph.updateDeviceParameterValue('chorus', 'depth', 2.5);
+    assert.equal(graph.chorus.depth, 1);
+    assert.equal(jamFmParameters.chorus.depth.value, 1);
+
+    graph.updateDeviceParameterValue('delay', 'feedback', 0.95);
+    assert.equal(graph.delay.feedback.value, 0.9);
+    assert.equal(jamFmParameters.delay.feedback.value, 0.95);
+
+    // Safe time/velocity guards
+    graph.playNote('C3', 2.0, true, '16n', -1);
+    graph.startNote('C3', -0.5, -2);
+    graph.stopNote(-3);
+    assert.deepEqual(triggerCalls, [
+      { method: 'triggerAttackRelease', args: ['C3', '16n', 0, 1] },
+      { method: 'triggerAttack', args: ['C3', 0, 0] },
+      { method: 'triggerRelease', args: [0] },
+    ]);
+  } finally {
+    jamFmParameters.filter.resonance.value = savedParams.resonance;
+    jamFmParameters.filter.rolloff.value = savedParams.rolloff;
+    jamFmParameters.chorus.feedback.value = savedParams.chorusFeedback;
+    jamFmParameters.chorus.depth.value = savedParams.chorusDepth;
+    jamFmParameters.delay.feedback.value = savedParams.delayFeedback;
+    if (prevTone === undefined) {
+      delete globalAny.Tone;
+    } else {
+      globalAny.Tone = prevTone;
+    }
+  }
 });

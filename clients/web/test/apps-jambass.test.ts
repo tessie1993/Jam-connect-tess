@@ -21,6 +21,13 @@ import {
   jamBassPatternCodec,
   type JamBassStep,
 } from '../apps/jamBASS/jambass-codec.ts';
+import {
+  DynamicEQBand,
+  EQ_PARAM_RAMP_SEC,
+  MAX_FREQ,
+  MIN_FREQ,
+  smoothSetParam,
+} from '../apps/jamBASS/DynamicEQBand.ts';
 import { jamBassParameters } from '../apps/jamBASS/jambass-params.ts';
 import { MAX_CC_SLOTS, ParameterCcBridge } from '../apps/shared/param-cc-bridge.ts';
 
@@ -313,3 +320,175 @@ test('JamBASS app source uses JamSessionBridge, createMasterAudioTap, and zero i
   assert.ok(!appSrc.includes('scheduleRepeat('));
   assert.ok(!appSrc.includes('.innerHTML'));
 });
+
+test('DynamicEQBand clamps out-of-bounds parameters and serializes cleanly', () => {
+  const band = new DynamicEQBand({
+    number: 2,
+    frequency: 99999,
+    Q: 0.01,
+    defaultGain: 42,
+    sidechainAmount: -99,
+    sidechainDrive: 12,
+    smoothing: 0.0001,
+    source: 'kick',
+    bypass: false,
+  });
+
+  assert.equal(band.frequency, MAX_FREQ);
+  assert.equal(band.Q, 0.2);
+  assert.equal(band.defaultGain, 18);
+  assert.equal(band.sidechainAmount, -24);
+  assert.equal(band.sidechainDrive, 4.0);
+  assert.equal(band.smoothing, 0.005);
+
+  band.frequency = 1;
+  band.Q = 99;
+  band.defaultGain = -99;
+  band.sidechainAmount = 99;
+  band.sidechainDrive = 0.01;
+  band.smoothing = 5;
+
+  assert.equal(band.frequency, MIN_FREQ);
+  assert.equal(band.Q, 12);
+  assert.equal(band.defaultGain, -18);
+  assert.equal(band.sidechainAmount, 24);
+  assert.equal(band.sidechainDrive, 0.2);
+  assert.equal(band.smoothing, 0.4);
+});
+
+test('DynamicEQBand smooths live parameter setters with rampTo and falls back cleanly', () => {
+  const rampCalls: Array<{ name: string; value: number; rampSec: number }> = [];
+  const targetCalls: Array<{ name: string; value: number; time: number; tc: number }> = [];
+
+  const makeRampParam = (name: string, initial: number) => ({
+    value: initial,
+    rampTo(v: number, r: number) {
+      rampCalls.push({ name, value: v, rampSec: r });
+      this.value = v;
+    },
+  });
+
+  const globalObj = globalThis as { Tone?: unknown };
+  const prevTone = globalObj.Tone;
+  globalObj.Tone = {
+    now: () => 1.25,
+    Filter: class {
+      frequency = makeRampParam('frequency', 1000);
+      Q = makeRampParam('Q', 1.5);
+      gain = makeRampParam('gain', 0);
+      type = 'peaking';
+      connect() {
+        return this;
+      }
+      dispose() {}
+    },
+    Gain: class {
+      gain = makeRampParam('sidechainDrive', 1.0);
+      chain() {
+        return this;
+      }
+      connect() {
+        return this;
+      }
+      dispose() {}
+    },
+    Follower: class {
+      smoothing = 0.04;
+      connect() {
+        return this;
+      }
+      dispose() {}
+    },
+    Multiply: class {
+      value: number;
+      constructor(v: number) {
+        this.value = v;
+      }
+      rampTo(v: number, r: number) {
+        rampCalls.push({ name: 'sidechainAmount', value: v, rampSec: r });
+        this.value = v;
+      }
+      dispose() {}
+    },
+    Add: class {
+      value: number;
+      constructor(v: number) {
+        this.value = v;
+      }
+      rampTo(v: number, r: number) {
+        rampCalls.push({ name: 'defaultGain', value: v, rampSec: r });
+        this.value = v;
+      }
+      dispose() {}
+    },
+    Waveform: class {
+      getValue() {
+        return new Float32Array(32);
+      }
+      dispose() {}
+    },
+  };
+
+  try {
+    const band = new DynamicEQBand({ frequency: 400, Q: 2, defaultGain: 0, sidechainAmount: -6 });
+    band.initAudio();
+
+    band.frequency = 850;
+    band.Q = 3.5;
+    band.defaultGain = 4;
+    band.sidechainAmount = -12;
+    band.sidechainDrive = 2.5;
+    band.bypass = true;
+
+    assert.deepEqual(rampCalls, [
+      { name: 'frequency', value: 850, rampSec: EQ_PARAM_RAMP_SEC },
+      { name: 'Q', value: 3.5, rampSec: EQ_PARAM_RAMP_SEC },
+      { name: 'defaultGain', value: 4, rampSec: EQ_PARAM_RAMP_SEC },
+      { name: 'sidechainAmount', value: -12, rampSec: EQ_PARAM_RAMP_SEC },
+      { name: 'sidechainDrive', value: 2.5, rampSec: EQ_PARAM_RAMP_SEC },
+      { name: 'defaultGain', value: 0, rampSec: EQ_PARAM_RAMP_SEC },
+      { name: 'sidechainAmount', value: 0, rampSec: EQ_PARAM_RAMP_SEC },
+    ]);
+
+    const targetParam = {
+      value: 1,
+      setTargetAtTime(v: number, t: number, tc: number) {
+        targetCalls.push({ name: 'target', value: v, time: t, tc });
+      },
+    };
+    smoothSetParam(targetParam, 2.5, 0.015);
+    assert.equal(targetCalls.length, 1);
+    assert.equal(targetCalls[0].value, 2.5);
+    assert.equal(targetCalls[0].time, 1.25);
+    assert.ok(Math.abs(targetCalls[0].tc - 0.005) < 1e-6);
+
+    const plainParam = { value: 1 };
+    smoothSetParam(plainParam, 3.25);
+    assert.equal(plainParam.value, 3.25);
+
+    band.dispose();
+  } finally {
+    if (prevTone === undefined) delete globalObj.Tone;
+    else globalObj.Tone = prevTone;
+  }
+});
+
+test('JamBASS DSP keeps live/offline parity and de-harshing safeguards', () => {
+  const appSrc = fs.readFileSync(path.join(JAMBASS_DIR, 'jambass-app.ts'), 'utf8');
+  assert.ok(!appSrc.includes("oversample: 'none'"), 'live distortion must not use oversample: none');
+  assert.equal((appSrc.match(/oversample: '2x'/g) ?? []).length, 2);
+  assert.equal((appSrc.match(/frequency: 7800/g) ?? []).length, 2);
+  assert.equal((appSrc.match(/MAX_FILTER_ENV_CEILING_HZ = 11000/g) ?? []).length, 1);
+  assert.ok(appSrc.includes('cancelAndHoldAtTime'));
+  assert.ok(!appSrc.includes('lastScScheduleEnd + 0.0001'));
+  assert.ok(!appSrc.includes('lastScTime + 0.0001'));
+  assert.ok(appSrc.includes('Math.max(0.0035, state.synth.scAttack / 1000)'));
+  assert.ok(appSrc.includes('Math.max(0.0035, synthSnap.scAttack / 1000)'));
+  assert.ok(appSrc.includes("noise: { type: 'pink' }"));
+  assert.ok(!appSrc.includes("noise: { type: 'white' }"));
+  assert.equal((appSrc.match(/frequency: 2400, Q: 1\.4/g) ?? []).length, 2);
+  assert.equal((appSrc.match(/\* 0\.28/g) ?? []).length, 3);
+  assert.equal((appSrc.match(/octaves: 4\.8/g) ?? []).length, 2);
+  assert.ok(appSrc.includes('function safeFilterQ('));
+});
+

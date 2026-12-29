@@ -96,6 +96,7 @@ export class AudioGraph {
   private masterWaveform: ToneAnalyserLike | null = null;
 
   private dubDelay: JamBreakzPingPongDelayNode | null = null;
+  private dubDelayDamp: JamBreakzFilterNode | null = null;
   private dubDelayReturn: JamBreakzGainNode | null = null;
   private roomReverb: JamBreakzReverbNode | null = null;
   private roomReverbDamp: JamBreakzFilterNode | null = null;
@@ -151,13 +152,15 @@ export class AudioGraph {
     let b1 = 0;
     let b2 = 0;
     let prevWhite = 0;
+    let blueLP = 0;
     for (let i = 0; i < poolLen; i++) {
       const white = Math.random() * 2 - 1;
       b0 = 0.99765 * b0 + white * 0.099046;
       b1 = 0.963 * b1 + white * 0.2965164;
       b2 = 0.57 * b2 + white * 1.0526913;
-      pinkPool[i] = (b0 + b1 + b2 + white * 0.1848) * 0.22;
-      bluePool[i] = (white - prevWhite) * 0.65;
+      pinkPool[i] = (b0 + b1 + b2 + white * 0.1848) * 0.13;
+      blueLP = 0.42 * blueLP + 0.58 * ((white - prevWhite) * 0.55);
+      bluePool[i] = blueLP;
       prevWhite = white;
     }
 
@@ -243,9 +246,15 @@ export class AudioGraph {
     filter.frequency.setValueAtTime(Math.max(60, Math.min(18000, params.cutoff)), t0);
     filter.Q.setValueAtTime(Math.max(0.4, Math.min(18, params.res)), t0);
 
+    const highCut = audioCtx.createBiquadFilter();
+    highCut.type = 'lowpass';
+    highCut.frequency.setValueAtTime(12000, t0);
+    highCut.Q.setValueAtTime(0.7, t0);
+
     const voiceGain = audioCtx.createGain();
     voiceGain.gain.setValueAtTime(0.9, t0);
-    filter.connect(voiceGain);
+    filter.connect(highCut);
+    highCut.connect(voiceGain);
     this.connectToDestination(voiceGain, destination);
 
     // 1) VCO: Sine + Square crossfade with exponential pitch bend
@@ -275,6 +284,17 @@ export class AudioGraph {
       modGain.connect(sqrOsc.frequency);
       modOsc.start(t0);
       modOsc.stop(t0 + totalDur);
+
+      if (isLive) {
+        modOsc.onended = () => {
+          try {
+            modOsc.disconnect();
+            modGain.disconnect();
+          } catch {
+            // Ignore teardown errors.
+          }
+        };
+      }
     }
 
     const sineGain = audioCtx.createGain();
@@ -302,8 +322,20 @@ export class AudioGraph {
     if (isLive) {
       sineOsc.onended = () => {
         try {
+          sineOsc.disconnect();
+          sineGain.disconnect();
+          vcoAmp.disconnect();
           filter.disconnect();
+          highCut.disconnect();
           voiceGain.disconnect();
+        } catch {
+          // Ignore teardown errors.
+        }
+      };
+      sqrOsc.onended = () => {
+        try {
+          sqrOsc.disconnect();
+          sqrGain.disconnect();
         } catch {
           // Ignore teardown errors.
         }
@@ -324,27 +356,40 @@ export class AudioGraph {
       noiseAmp.connect(filter);
       noiseSrc.start(t0);
       noiseSrc.stop(t0 + noiseDur + 0.04);
+
+      if (isLive) {
+        noiseSrc.onended = () => {
+          try {
+            noiseSrc.disconnect();
+            noiseAmp.disconnect();
+          } catch {
+            // Ignore teardown errors.
+          }
+        };
+      }
     }
 
-    // 3) Transient Click Impulse
+    // 3) Transient Click Impulse (micro-attacked and routed through highCut ceiling)
     if (params.click > 0.01) {
       const clickOsc = audioCtx.createOscillator();
       clickOsc.type = 'triangle';
-      clickOsc.frequency.setValueAtTime(2800, t0);
-      clickOsc.frequency.exponentialRampToValueAtTime(220, t0 + 0.008);
+      clickOsc.frequency.setValueAtTime(2100, t0);
+      clickOsc.frequency.exponentialRampToValueAtTime(200, t0 + 0.008);
 
       const clickAmp = audioCtx.createGain();
-      clickAmp.gain.setValueAtTime(params.click * 0.85, t0);
+      clickAmp.gain.setValueAtTime(0.0001, t0);
+      clickAmp.gain.linearRampToValueAtTime(params.click * 0.6, t0 + 0.0012);
       clickAmp.gain.exponentialRampToValueAtTime(0.0008, t0 + 0.01);
 
       clickOsc.connect(clickAmp);
-      this.connectToDestination(clickAmp, destination);
+      clickAmp.connect(highCut);
       clickOsc.start(t0);
       clickOsc.stop(t0 + 0.014);
 
       if (isLive) {
         clickOsc.onended = () => {
           try {
+            clickOsc.disconnect();
             clickAmp.disconnect();
           } catch {
             // Ignore teardown errors.
@@ -380,8 +425,19 @@ export class AudioGraph {
     if (peak > 0.001) {
       const scale = 0.92 / peak;
       for (let i = 0; i < ch.length; i++) {
-        ch[i] = Math.tanh(ch[i] * scale * 1.15);
+        ch[i] = Math.tanh(ch[i] * scale * 1.05);
       }
+    }
+
+    const fadeInSamples = Math.min(Math.floor(sampleRate * 0.001), Math.floor(ch.length * 0.05));
+    for (let i = 0; i < fadeInSamples; i++) {
+      ch[i] *= fadeInSamples > 1 ? i / (fadeInSamples - 1) : 0;
+    }
+
+    const fadeOutSamples = Math.min(Math.floor(sampleRate * 0.006), Math.floor(ch.length * 0.15));
+    for (let i = 0; i < fadeOutSamples; i++) {
+      const idx = ch.length - 1 - i;
+      ch[idx] *= fadeOutSamples > 1 ? i / (fadeOutSamples - 1) : 0;
     }
 
     return rendered;
@@ -527,12 +583,12 @@ export class AudioGraph {
 
       this.fillVerbOut.connect(this.fillVerbDelay);
 
-      // 3) Master Drive (no 2x oversample on mobile), Compression & -2dB Limiter
+      // 3) Master Drive (2x oversample), Compression & -2dB Limiter
       this.masterDrive = new Tone.WaveShaper(
         this.makeShaperCurve(this.state.masterPunch * 0.55, 0),
         SHAPER_SAMPLES,
       ) as unknown as JamBreakzWaveShaperNode;
-      this.masterDrive.oversample = 'none';
+      this.masterDrive.oversample = '2x';
       this.masterCompressor = new Tone.Compressor({
         threshold: -16,
         ratio: this.state.masterCompRatio,
@@ -558,9 +614,12 @@ export class AudioGraph {
         feedback: this.state.masterDelayFb,
         wet: 1.0,
       });
+      this.dubDelayDamp = new FilterCtor({
+        frequency: 3800,
+        type: 'lowpass',
+      });
       this.dubDelayReturn = new Tone.Gain(0.45) as unknown as JamBreakzGainNode;
-      this.dubDelay.connect(this.dubDelayReturn);
-      this.dubDelayReturn.connect(this.masterBus);
+      this.dubDelay.chain(this.dubDelayDamp, this.dubDelayReturn, this.masterBus);
 
       this.roomReverb = new ReverbCtor({
         decay: 1.65,
@@ -584,12 +643,19 @@ export class AudioGraph {
           this.makeShaperCurve(tr.drive, tr.crush),
           SHAPER_SAMPLES,
         ) as unknown as JamBreakzWaveShaperNode;
+        shaper.oversample = '2x';
+        const shaperFilter = new FilterCtor({
+          frequency: 11500,
+          type: 'lowpass',
+          rolloff: -12,
+        });
         const vol = new Tone.Gain(tr.volume) as unknown as JamBreakzGainNode;
         const delaySend = new Tone.Gain(tr.delaySend) as unknown as JamBreakzGainNode;
         const reverbSend = new Tone.Gain(tr.reverbSend) as unknown as JamBreakzGainNode;
 
         input.connect(shaper);
-        shaper.connect(vol);
+        shaper.connect(shaperFilter);
+        shaperFilter.connect(vol);
         vol.connect(this.masterBus);
 
         vol.connect(delaySend);
@@ -598,7 +664,7 @@ export class AudioGraph {
         vol.connect(reverbSend);
         reverbSend.connect(this.roomReverb);
 
-        tr.audioNodes = { nativeInput, input, shaper, vol, delaySend, reverbSend };
+        tr.audioNodes = { nativeInput, input, shaper, shaperFilter, vol, delaySend, reverbSend };
       });
 
       await Promise.all([
@@ -635,6 +701,18 @@ export class AudioGraph {
     const rawCtx = this.getToneContext().rawContext;
     const t = Math.max(rawCtx.currentTime, time);
 
+    // Same-track voice choke prevents phase pileup clicks on 1/32-1/64 ratchets/fills
+    if (tr.activeSource) {
+      try {
+        tr.activeSource.gainNode.gain.cancelScheduledValues(t);
+        tr.activeSource.gainNode.gain.setTargetAtTime(0.0001, t, 0.004);
+        tr.activeSource.src.stop(t + 0.02);
+      } catch {
+        // Ignore teardown errors.
+      }
+      tr.activeSource = null;
+    }
+
     // Closed Hat (T4 / idx 3) chokes Open Hat (T5 / idx 4)
     if (trackIndex === 3 && this.tracks[4]?.activeSource) {
       try {
@@ -660,13 +738,17 @@ export class AudioGraph {
     const envGain = rawCtx.createGain();
     const velocity = Math.max(0.05, Math.min(1.0, opts.velocity ?? 0.9));
     const effectiveDur = Math.max(0.025, (buf.duration / playbackRate) * tr.decay);
+    const attackDur = Math.min(0.002, effectiveDur * 0.25);
+    const attackEnd = t + attackDur;
 
-    envGain.gain.setValueAtTime(velocity, t);
+    envGain.gain.setValueAtTime(0.0001, t);
+    envGain.gain.linearRampToValueAtTime(velocity, attackEnd);
     if (tr.decay < 0.98) {
-      envGain.gain.setValueAtTime(velocity, t + effectiveDur * 0.65);
+      const holdEnd = Math.max(attackEnd, Math.min(t + effectiveDur - 0.001, t + effectiveDur * 0.65));
+      envGain.gain.setValueAtTime(velocity, holdEnd);
       envGain.gain.exponentialRampToValueAtTime(0.0001, t + effectiveDur);
     } else {
-      const fadeStart = Math.max(t + 0.004, t + effectiveDur - 0.004);
+      const fadeStart = Math.max(attackEnd, Math.min(t + effectiveDur - 0.001, t + effectiveDur - 0.004));
       envGain.gain.setValueAtTime(velocity, fadeStart);
       envGain.gain.linearRampToValueAtTime(0.0001, t + effectiveDur);
     }
@@ -968,6 +1050,9 @@ export class AudioGraph {
   }
 
   resetFillReverbAudio(): void {
+    if (this.fillVerbDelay) {
+      rampParam(this.fillVerbDelay.wet, 0, 0.08);
+    }
     if (
       !this.fillVerbWet ||
       !this.fillVerbDry ||
@@ -984,9 +1069,11 @@ export class AudioGraph {
     rampParam(this.fillVerbLargeGain.gain, 0, 0.08);
 
     clearTimeout(this.fillVerbDisconnectTimer);
-    this.fillVerbDisconnectTimer = window.setTimeout(() => {
-      if (!this.state.fillVerbRunning) this._setFillVerbConnected(false);
-    }, 120);
+    if (typeof window !== 'undefined') {
+      this.fillVerbDisconnectTimer = window.setTimeout(() => {
+        if (!this.state.fillVerbRunning) this._setFillVerbConnected(false);
+      }, 120);
+    }
   }
 
   getWaveform(): ToneAnalyserLike | null {

@@ -25,7 +25,7 @@ export class TR909Rimshot {
     this.click = new Tone.NoiseSynth({
       noise: { type: 'pink' },
       envelope: {
-        attack: 0.001,
+        attack: 0.0018,
         decay: 0.008,
         sustain: 0,
         release: 0.005,
@@ -33,24 +33,24 @@ export class TR909Rimshot {
     });
 
     this.clickFilter = new Tone.Filter({
-      frequency: 3200,
+      frequency: 2500,
       type: 'bandpass',
-      Q: 2.5,
+      Q: 1.7,
     });
-    this.clickGain = new Tone.Gain(0.8);
+    this.clickGain = new Tone.Gain(0.55);
     this.click.chain(this.clickFilter, this.clickGain, this.output);
 
     // Body Oscillator 1: Lower resonance (~215 Hz)
     this.osc1 = new Tone.Synth({
       oscillator: { type: 'sine' },
       envelope: {
-        attack: 0.001,
+        attack: 0.0018,
         decay: 0.075,
         sustain: 0,
         release: 0.01,
       },
     });
-    this.gain1 = new Tone.Gain(0.7);
+    this.gain1 = new Tone.Gain(0.55);
     this.osc1.connect(this.gain1);
     this.gain1.connect(this.output);
 
@@ -58,13 +58,13 @@ export class TR909Rimshot {
     this.osc2 = new Tone.Synth({
       oscillator: { type: 'sine' },
       envelope: {
-        attack: 0.001,
+        attack: 0.0018,
         decay: 0.065,
         sustain: 0,
         release: 0.01,
       },
     });
-    this.gain2 = new Tone.Gain(1.0);
+    this.gain2 = new Tone.Gain(0.75);
     this.osc2.connect(this.gain2);
     this.gain2.connect(this.output);
 
@@ -72,18 +72,18 @@ export class TR909Rimshot {
     this.osc3 = new Tone.Synth({
       oscillator: { type: 'sine' },
       envelope: {
-        attack: 0.001,
+        attack: 0.0018,
         decay: 0.025,
         sustain: 0,
         release: 0.005,
       },
     });
-    this.gain3 = new Tone.Gain(0.35);
+    this.gain3 = new Tone.Gain(0.25);
     this.osc3.connect(this.gain3);
     this.gain3.connect(this.output);
 
     // Gentle saturation to mimic analog clipping of the 909 output stage
-    this.distortion = new Tone.Distortion(0.08);
+    this.distortion = new Tone.Distortion({ distortion: 0.06, oversample: '2x' });
     this.output.connect(this.distortion);
   }
 

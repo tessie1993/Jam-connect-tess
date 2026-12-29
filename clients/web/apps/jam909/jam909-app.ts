@@ -266,18 +266,12 @@ export class Jam909App extends JamConnectApp {
     const isLive = this.jam909AudioGraph.liveMode[instrumentName];
     const velocity = accent ? 1 : 0.7;
 
-    // Hi-hat choke group: CH stops OH immediately.
-    if (instrumentName === 'CH') {
-      const ohLive = this.jam909AudioGraph.devices.instruments.OH as DrumVoiceLike | undefined;
-      const ohPlayer = this.jam909AudioGraph.players.OH;
-      ohLive?.triggerRelease?.(time);
-      if (ohPlayer && ohPlayer.loaded) {
-        ohPlayer.stop(time);
-      }
-    }
-
     const player = this.jam909AudioGraph.players[instrumentName];
     if (!isLive && player && player.loaded) {
+      // Hi-hat choke group: CH stops OH smoothly to avoid clicks.
+      if (instrumentName === 'CH') {
+        this.jam909AudioGraph.chokeOpenHat(time);
+      }
       player.start(time, 0);
       return;
     }
@@ -286,6 +280,9 @@ export class Jam909App extends JamConnectApp {
       instrumentName
     ] as DrumVoiceLike | undefined;
     if (instrument) {
+      if (instrumentName === 'CH' && instrument !== this.jam909AudioGraph.devices.instruments.CH) {
+        this.jam909AudioGraph.chokeOpenHat(time);
+      }
       this.jam909AudioGraph.playDrum(instrument, time, velocity);
     }
   }

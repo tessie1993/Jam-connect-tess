@@ -21,13 +21,15 @@ export interface DrumVoiceLike extends AudioDeviceLike {
 
 export class Jam909AudioGraph extends AudioGraphBase {
   jam909Params: Jam909Parameters;
+  distortionToneFilter: ToneFilterNode;
   sampleBuffers: Record<string, ToneAudioBufferLike | null>;
   liveMode: Record<string, boolean>;
   players: Record<string, TonePlayerNode>;
 
   constructor() {
-    super(parameters, -1, -30, 3);
+    super(parameters, -1.5, -22, 3.5);
     this.jam909Params = parameters;
+    this.makeupGain.gain.value = this.jam909Params.limiter.makeup.value;
 
     const reverb = new Tone.Reverb({
       preDelay: this.jam909Params.reverb.preDelay.value,
@@ -39,7 +41,13 @@ export class Jam909AudioGraph extends AudioGraphBase {
       distortion: this.jam909Params.distortion.distortion.value,
       oversample: this.jam909Params.distortion.oversample.value,
       wet: 1,
+    });
+    this.distortionToneFilter = new Tone.Filter({
+      frequency: 9500,
+      type: 'lowpass',
+      rolloff: -12,
     }).connect(this.groupBus);
+    distortion.connect(this.distortionToneFilter);
     this.devices.effects.distortion = distortion as unknown as AudioDeviceLike;
 
     const bd = this.createBD();
@@ -322,14 +330,29 @@ export class Jam909AudioGraph extends AudioGraphBase {
         this.playDrum(voice, 0, 1.0);
       } else if (instrumentName === 'RC') {
         voice = this.createRC().toDestination() as unknown as DrumVoiceLike;
-        this.playDrum(voice, 0, 4.0);
+        this.playDrum(voice, 0, 1.0);
       }
     }, duration);
 
     return buffer;
   }
 
+  chokeOpenHat(time?: number): void {
+    const ohLive = this.devices.instruments.OH as DrumVoiceLike | undefined;
+    ohLive?.triggerRelease?.(time);
+    const ohPlayer = this.players.OH;
+    if (ohPlayer) {
+      ohPlayer.fadeOut = 0.008;
+      if (ohPlayer.state === 'started') {
+        ohPlayer.stop(time);
+      }
+    }
+  }
+
   playDrum(instrument: DrumVoiceLike, time: number, velocity: number): void {
+    if (instrument === this.devices.instruments.CH) {
+      this.chokeOpenHat(time);
+    }
     if (instrument.duration) {
       if (instrument.note) {
         instrument.triggerAttackRelease?.(instrument.note, instrument.duration, time, velocity);
@@ -345,10 +368,38 @@ export class Jam909AudioGraph extends AudioGraphBase {
     }
   }
 
+  private _attachPostFilter<T extends ToneDisposableNode>(
+    voice: T,
+    filterOptions: { frequency: number; type: string; rolloff: number },
+  ): T {
+    const postFilter = new Tone.Filter(filterOptions);
+    const originalConnect = voice.connect.bind(voice);
+    const originalDispose = voice.dispose.bind(voice);
+    originalConnect(postFilter);
+
+    voice.connect = (destination: unknown, outputNum?: number, inputNum?: number): T => {
+      if (outputNum !== undefined || inputNum !== undefined) {
+        postFilter.connect(destination, outputNum, inputNum);
+      } else {
+        postFilter.connect(destination);
+      }
+      return voice;
+    };
+    voice.toDestination = (): T => {
+      postFilter.toDestination();
+      return voice;
+    };
+    voice.dispose = (): void => {
+      originalDispose();
+      postFilter.dispose();
+    };
+    return voice;
+  }
+
   createBD(): ToneSynthLike {
     const BD = new Tone.MembraneSynth({
       pitchDecay: this.jam909Params.BD.pitchDecay.value,
-      octaves: 6,
+      octaves: 5.2,
       detune: this.jam909Params.BD.tune.value,
       oscillator: { type: 'sine' },
       envelope: {
@@ -367,7 +418,7 @@ export class Jam909AudioGraph extends AudioGraphBase {
   createSD(): TR909Snare {
     const SD = new TR909Snare();
     SD.bodySynth.detune.value = this.jam909Params.SD.tune.value;
-    SD.bodySynth.envelope.decay = this.jam909Params.SD.decay.value;
+    SD.decay = this.jam909Params.SD.decay.value;
     SD.note = 'C2';
     SD.padNote = DRUM_PAD_NOTE_NAMES.SD;
     SD.duration = '16n';
@@ -378,7 +429,7 @@ export class Jam909AudioGraph extends AudioGraphBase {
     const CP = new Tone.NoiseSynth({
       noise: { type: 'pink' },
       envelope: {
-        attack: 0.003,
+        attack: 0.0045,
         decay: this.jam909Params.CP.decay.value,
         sustain: 0,
         release: 0.2,
@@ -387,7 +438,11 @@ export class Jam909AudioGraph extends AudioGraphBase {
     CP.note = '';
     CP.padNote = DRUM_PAD_NOTE_NAMES.CP;
     CP.duration = '16n';
-    return CP;
+    return this._attachPostFilter(CP, {
+      frequency: 7500,
+      type: 'lowpass',
+      rolloff: -12,
+    });
   }
 
   createLT(): TR909TomVoice {
@@ -435,40 +490,52 @@ export class Jam909AudioGraph extends AudioGraphBase {
 
   createCH(): ToneSynthLike {
     const CH = new Tone.MetalSynth({
+      volume: -6,
       detune: this.jam909Params.CH.tune.value,
       envelope: {
-        attack: 0.001,
+        attack: 0.0025,
         decay: this.jam909Params.CH.decay.value,
         sustain: 0,
         release: 0.2,
       },
       harmonicity: 0.65,
       modulationIndex: 1,
-      octaves: 0.832,
+      resonance: 3100,
+      octaves: 0.72,
     });
     CH.note = 'G3';
     CH.padNote = DRUM_PAD_NOTE_NAMES.CH;
     CH.duration = '';
-    return CH;
+    return this._attachPostFilter(CH, {
+      frequency: 11200,
+      type: 'lowpass',
+      rolloff: -12,
+    });
   }
 
   createOH(): ToneSynthLike {
     const OH = new Tone.MetalSynth({
+      volume: -6,
       detune: this.jam909Params.OH.tune.value,
       envelope: {
-        attack: 0.001,
+        attack: 0.0025,
         decay: this.jam909Params.OH.decay.value,
         sustain: 0.0,
         release: 0.2,
       },
       harmonicity: 0.65,
       modulationIndex: 1,
-      octaves: 0.832,
+      resonance: 3100,
+      octaves: 0.72,
     });
     OH.note = 'G3';
     OH.padNote = DRUM_PAD_NOTE_NAMES.OH;
     OH.duration = '2n';
-    return OH;
+    return this._attachPostFilter(OH, {
+      frequency: 11200,
+      type: 'lowpass',
+      rolloff: -12,
+    });
   }
 
   createRC(): TR909Ride {

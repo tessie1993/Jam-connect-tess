@@ -220,3 +220,526 @@ test('Jam909 index.html removes legacy scripts/SW and keeps unified JAM tab + MI
     assert.ok(html.includes(required), `index.html must contain ${required}`);
   }
 });
+
+test('Jam909 parameter defaults fix SD.decay, distortion oversample, dynamics, and drum drive sends', () => {
+  // SD.decay goes through TR909Snare.decay setter so both body and noise respond.
+  assert.equal(parameters.SD.decay.deviceParameter, 'decay');
+  assert.equal(parameters.SD.decay.value, 0.16);
+
+  // OH reverb range matches all other drums (0..1).
+  assert.equal(parameters.OH.reverb.range.max, 1);
+
+  // Distortion and master bus dynamics defaults.
+  assert.equal(parameters.distortion.oversample.value, '2x');
+  assert.deepEqual(parameters.distortion.oversample.options, ['none', '2x', '4x']);
+  assert.equal(parameters.distortion.distortion.value, 0.25);
+
+  assert.equal(parameters.compressor.threshold.value, -22);
+  assert.equal(parameters.compressor.ratio.value, 3.5);
+  assert.equal(parameters.limiter.threshold.value, -1.5);
+  assert.equal(parameters.limiter.makeup.value, 1);
+
+  // Moderated default drive sends across all 10 drum voices.
+  const expectedDrives: Record<string, number> = {
+    BD: 0.22,
+    SD: 0.25,
+    CP: 0.15,
+    LT: 0.2,
+    MT: 0.18,
+    HT: 0.18,
+    CH: 0.08,
+    OH: 0.08,
+    RS: 0.15,
+    RC: 0.08,
+  };
+  for (const [drum, expected] of Object.entries(expectedDrives)) {
+    assert.equal(parameters[drum].drive.value, expected, `${drum}.drive should default to ${expected}`);
+  }
+});
+
+interface MockNodeRecord {
+  kind: string;
+  options: unknown;
+  connectedTo: unknown[];
+  toDestCalls: number;
+  disposed: boolean;
+  chained: unknown[][];
+}
+
+function createToneMock() {
+  const created: MockNodeRecord[] = [];
+  const offlineCallbacks: Array<{ duration: number }> = [];
+
+  function makeNode(kind: string, options?: unknown) {
+    const rec: MockNodeRecord = {
+      kind,
+      options,
+      connectedTo: [],
+      toDestCalls: 0,
+      disposed: false,
+      chained: [],
+    };
+    created.push(rec);
+    const node: Record<string, unknown> = {
+      __rec: rec,
+      name: kind,
+      connect(dest: unknown) {
+        rec.connectedTo.push(dest);
+        return this;
+      },
+      toDestination() {
+        rec.toDestCalls += 1;
+        return this;
+      },
+      chain(...nodes: unknown[]) {
+        rec.chained.push(nodes);
+        return this;
+      },
+      dispose() {
+        rec.disposed = true;
+      },
+    };
+    return node;
+  }
+
+  class MockGain {
+    gain: { value: number };
+    __rec: MockNodeRecord;
+    constructor(val = 1) {
+      const base = makeNode('Gain', val);
+      Object.assign(this, base);
+      this.__rec = base.__rec as MockNodeRecord;
+      this.gain = { value: val };
+    }
+    connect!: (dest: unknown) => this;
+    toDestination!: () => this;
+    chain!: (...nodes: unknown[]) => this;
+    dispose!: () => void;
+  }
+
+  class MockFilter {
+    frequency: { value: number };
+    Q: { value: number };
+    type: string;
+    rolloff: number;
+    __rec: MockNodeRecord;
+    constructor(opts: Record<string, unknown> = {}) {
+      const base = makeNode('Filter', opts);
+      Object.assign(this, base);
+      this.__rec = base.__rec as MockNodeRecord;
+      this.frequency = { value: Number(opts.frequency ?? 350) };
+      this.Q = { value: Number(opts.Q ?? 1) };
+      this.type = String(opts.type ?? 'lowpass');
+      this.rolloff = Number(opts.rolloff ?? -12);
+    }
+    connect!: (dest: unknown) => this;
+    toDestination!: () => this;
+    chain!: (...nodes: unknown[]) => this;
+    dispose!: () => void;
+  }
+
+  class MockChannel {
+    volume: { value: number };
+    pan: { value: number };
+    __rec: MockNodeRecord;
+    constructor(opts: Record<string, unknown> = {}) {
+      const base = makeNode('Channel', opts);
+      Object.assign(this, base);
+      this.__rec = base.__rec as MockNodeRecord;
+      this.volume = { value: Number(opts.volume ?? 0) };
+      this.pan = { value: Number(opts.pan ?? 0) };
+    }
+    connect!: (dest: unknown) => this;
+    toDestination!: () => this;
+    chain!: (...nodes: unknown[]) => this;
+    dispose!: () => void;
+  }
+
+  class MockDistortion {
+    distortion: number;
+    oversample: string;
+    wet: { value: number };
+    name = 'Distortion';
+    __rec: MockNodeRecord;
+    constructor(opts: number | Record<string, unknown> = 0.4) {
+      const base = makeNode('Distortion', opts);
+      Object.assign(this, base);
+      this.__rec = base.__rec as MockNodeRecord;
+      if (typeof opts === 'number') {
+        this.distortion = opts;
+        this.oversample = 'none';
+        this.wet = { value: 1 };
+      } else {
+        this.distortion = Number(opts.distortion ?? 0.4);
+        this.oversample = String(opts.oversample ?? 'none');
+        this.wet = { value: Number(opts.wet ?? 1) };
+      }
+    }
+    connect!: (dest: unknown) => this;
+    toDestination!: () => this;
+    chain!: (...nodes: unknown[]) => this;
+    dispose!: () => void;
+  }
+
+  class MockSynth {
+    detune: { value: number };
+    envelope: Record<string, number>;
+    modulationEnvelope: Record<string, number>;
+    noise: { type: string };
+    calls: Array<{ method: string; args: unknown[] }> = [];
+    __rec: MockNodeRecord;
+    constructor(kind: string, opts: Record<string, unknown> = {}) {
+      const base = makeNode(kind, opts);
+      Object.assign(this, base);
+      this.__rec = base.__rec as MockNodeRecord;
+      this.detune = { value: Number(opts.detune ?? 0) };
+      this.envelope = {
+        attack: 0.005,
+        decay: 0.1,
+        sustain: 0,
+        release: 0.1,
+        ...((opts.envelope as Record<string, number> | undefined) ?? {}),
+      };
+      this.modulationEnvelope = {
+        attack: 0.005,
+        decay: 0.1,
+        sustain: 0,
+        release: 0.1,
+        ...((opts.modulationEnvelope as Record<string, number> | undefined) ?? {}),
+      };
+      this.noise = {
+        type: String((opts.noise as Record<string, unknown> | undefined)?.type ?? 'white'),
+      };
+    }
+    triggerAttackRelease(...args: unknown[]) {
+      this.calls.push({ method: 'triggerAttackRelease', args });
+    }
+    triggerAttack(...args: unknown[]) {
+      this.calls.push({ method: 'triggerAttack', args });
+    }
+    triggerRelease(...args: unknown[]) {
+      this.calls.push({ method: 'triggerRelease', args });
+    }
+    connect!: (dest: unknown) => this;
+    toDestination!: () => this;
+    chain!: (...nodes: unknown[]) => this;
+    dispose!: () => void;
+  }
+
+  class MockPlayer {
+    buffer: unknown = null;
+    loaded = true;
+    fadeOut = 0;
+    state = 'stopped';
+    calls: Array<{ method: string; args: unknown[] }> = [];
+    __rec: MockNodeRecord;
+    constructor() {
+      const base = makeNode('Player');
+      Object.assign(this, base);
+      this.__rec = base.__rec as MockNodeRecord;
+    }
+    start(...args: unknown[]) {
+      this.state = 'started';
+      this.calls.push({ method: 'start', args });
+      return this;
+    }
+    stop(...args: unknown[]) {
+      this.state = 'stopped';
+      this.calls.push({ method: 'stop', args });
+      return this;
+    }
+    connect!: (dest: unknown) => this;
+    toDestination!: () => this;
+    chain!: (...nodes: unknown[]) => this;
+    dispose!: () => void;
+  }
+
+  const toneMock = {
+    now: () => 0,
+    start: async () => {},
+    getContext: () => ({}),
+    Gain: MockGain,
+    Split: class {
+      constructor(ch?: number) {
+        Object.assign(this, makeNode('Split', ch));
+      }
+    },
+    Merge: class {
+      constructor() {
+        Object.assign(this, makeNode('Merge'));
+      }
+    },
+    Compressor: class {
+      threshold: { value: number };
+      ratio: { value: number };
+      __rec: MockNodeRecord;
+      constructor(threshold = -24, ratio = 12) {
+        const base = makeNode('Compressor', { threshold, ratio });
+        Object.assign(this, base);
+        this.__rec = base.__rec as MockNodeRecord;
+        this.threshold = { value: threshold };
+        this.ratio = { value: ratio };
+      }
+    },
+    Limiter: class {
+      threshold: { value: number };
+      __rec: MockNodeRecord;
+      constructor(threshold = -6) {
+        const base = makeNode('Limiter', { threshold });
+        Object.assign(this, base);
+        this.__rec = base.__rec as MockNodeRecord;
+        this.threshold = { value: threshold };
+      }
+    },
+    Reverb: class {
+      name = 'Reverb';
+      constructor(opts?: unknown) {
+        Object.assign(this, makeNode('Reverb', opts));
+      }
+    },
+    Distortion: MockDistortion,
+    BitCrusher: class {
+      bits: { value: number };
+      constructor(opts?: { bits?: number }) {
+        Object.assign(this, makeNode('BitCrusher', opts));
+        this.bits = { value: opts?.bits ?? 4 };
+      }
+    },
+    Filter: MockFilter,
+    Channel: MockChannel,
+    Synth: class extends MockSynth {
+      constructor(opts?: Record<string, unknown>) {
+        super('Synth', opts);
+      }
+    },
+    FMSynth: class extends MockSynth {
+      constructor(opts?: Record<string, unknown>) {
+        super('FMSynth', opts);
+      }
+    },
+    MembraneSynth: class extends MockSynth {
+      constructor(opts?: Record<string, unknown>) {
+        super('MembraneSynth', opts);
+      }
+    },
+    MetalSynth: class extends MockSynth {
+      constructor(opts?: Record<string, unknown>) {
+        super('MetalSynth', opts);
+      }
+    },
+    NoiseSynth: class extends MockSynth {
+      constructor(opts?: Record<string, unknown>) {
+        super('NoiseSynth', opts);
+      }
+    },
+    Player: MockPlayer,
+    async Offline(cb: () => void | Promise<void>, duration: number) {
+      offlineCallbacks.push({ duration });
+      await cb();
+      return { duration, loaded: true };
+    },
+  };
+
+  return { toneMock, created, offlineCallbacks };
+}
+
+test('TR909 drum voices apply de-harshing filters, softer attacks, and full dispose cleanup', async () => {
+  const prevTone = (globalThis as Record<string, unknown>).Tone;
+  const { toneMock } = createToneMock();
+  (globalThis as Record<string, unknown>).Tone = toneMock;
+
+  try {
+    const { TR909Ride } = await import('../apps/jam909/devices/TR909Ride.ts');
+    const { TR909Rimshot } = await import('../apps/jam909/devices/TR909Rimshot.ts');
+    const { TR909Snare } = await import('../apps/jam909/devices/TR909Snare.ts');
+    const { TR909TomVoice } = await import('../apps/jam909/devices/TR909Toms.ts');
+
+    // TR909Ride
+    const ride = new TR909Ride({ tune: 1.0, decay: 2.0 });
+    assert.equal(ride.postFilter.frequency.value, 10500);
+    assert.equal(ride.postFilter.type, 'lowpass');
+    assert.equal(ride.washLowpass.frequency.value, 11500);
+    assert.equal(ride.washLowpass.type, 'lowpass');
+    assert.equal(ride.stick.envelope.attack, 0.0018);
+    assert.equal((ride.stickGain as unknown as { gain: { value: number } }).gain.value, 0.28);
+    assert.equal((ride.metalGain as unknown as { gain: { value: number } }).gain.value, 0.58);
+    const metalOpts = (ride.metalCore as unknown as { __rec: MockNodeRecord }).__rec
+      .options as Record<string, unknown>;
+    assert.equal(metalOpts.modulationIndex, 8.5);
+    assert.equal((metalOpts.modulation as { type: string }).type, 'triangle');
+    assert.equal(ride.metalCore.envelope.attack, 0.003);
+    assert.deepEqual(
+      (ride.cymbalMixer as unknown as { __rec: MockNodeRecord }).__rec.chained[0],
+      [ride.bodyFilter, ride.bitCrusher, ride.postFilter, ride.output],
+    );
+    assert.deepEqual(
+      (ride.wash as unknown as { __rec: MockNodeRecord }).__rec.chained[0],
+      [ride.washFilter, ride.washLowpass, ride.washGain],
+    );
+    ride.triggerAttack(0, 1);
+    const stickCall = (ride.stick as unknown as { calls: Array<{ args: unknown[] }> }).calls[0];
+    assert.equal(stickCall.args[0], 3400);
+    ride.dispose();
+    assert.equal((ride.postFilter as unknown as { __rec: MockNodeRecord }).__rec.disposed, true);
+    assert.equal((ride.washLowpass as unknown as { __rec: MockNodeRecord }).__rec.disposed, true);
+
+    // TR909Rimshot
+    const rs = new TR909Rimshot();
+    assert.equal(rs.distortion.distortion, 0.06);
+    assert.equal(rs.distortion.oversample, '2x');
+    assert.equal(rs.click.envelope.attack, 0.0018);
+    assert.equal(rs.osc1.envelope.attack, 0.0018);
+    assert.equal(rs.osc2.envelope.attack, 0.0018);
+    assert.equal(rs.osc3.envelope.attack, 0.0018);
+    assert.equal(rs.clickFilter.frequency.value, 2500);
+    assert.equal(rs.clickFilter.Q.value, 1.7);
+    assert.equal((rs.clickGain as unknown as { gain: { value: number } }).gain.value, 0.55);
+    assert.equal((rs.gain1 as unknown as { gain: { value: number } }).gain.value, 0.55);
+    assert.equal((rs.gain2 as unknown as { gain: { value: number } }).gain.value, 0.75);
+    assert.equal((rs.gain3 as unknown as { gain: { value: number } }).gain.value, 0.25);
+
+    // TR909Snare
+    const sd = new TR909Snare();
+    assert.equal(sd.bodySynth.envelope.attack, 0.0022);
+    assert.equal(sd.noiseSynth.envelope.attack, 0.0022);
+    assert.equal(sd.filter.frequency.value, 1850);
+    assert.equal(sd.filter.type, 'highpass');
+    assert.equal(sd.highCut.frequency.value, 9200);
+    assert.equal(sd.highCut.type, 'lowpass');
+    sd.decay = 0.22;
+    assert.equal(sd.noiseSynth.envelope.decay, 0.22);
+    assert.equal(sd.bodySynth.envelope.decay, 0.25);
+    sd.dispose();
+    assert.equal((sd.highCut as unknown as { __rec: MockNodeRecord }).__rec.disposed, true);
+
+    // TR909TomVoice
+    const tom = new TR909TomVoice('mid');
+    assert.equal(tom.body1.envelope.attack, 0.003);
+    assert.equal(tom.body2.envelope.attack, 0.003);
+    assert.equal(tom.click.noise.type, 'pink');
+    assert.equal(tom.click.envelope.attack, 0.002);
+    assert.equal(tom.clickFilter.frequency.value, 1850);
+    assert.equal(tom.clickFilter.Q.value, 1.4);
+  } finally {
+    if (prevTone === undefined) {
+      delete (globalThis as Record<string, unknown>).Tone;
+    } else {
+      (globalThis as Record<string, unknown>).Tone = prevTone;
+    }
+  }
+});
+
+test('Jam909AudioGraph fixes RC velocity, routes post-filters, and implements safe CH -> OH choke', async () => {
+  const prevTone = (globalThis as Record<string, unknown>).Tone;
+  const { toneMock } = createToneMock();
+  (globalThis as Record<string, unknown>).Tone = toneMock;
+
+  try {
+    const { Jam909AudioGraph } = await import('../apps/jam909/jam909-audiograph.ts');
+    const graph = new Jam909AudioGraph();
+
+    // Master dynamics and unity makeup gain
+    assert.equal((graph.masterLimiter as unknown as { threshold: { value: number } }).threshold.value, -1.5);
+    assert.equal((graph.masterCompressor as unknown as { threshold: { value: number } }).threshold.value, -22);
+    assert.equal((graph.masterCompressor as unknown as { ratio: { value: number } }).ratio.value, 3.5);
+    assert.equal(graph.makeupGain.gain.value, 1);
+
+    // Post-distortion warmth lowpass
+    assert.equal(graph.distortionToneFilter.frequency.value, 9500);
+    assert.equal(graph.distortionToneFilter.type, 'lowpass');
+    const distRec = (graph.devices.effects.distortion as unknown as { __rec: MockNodeRecord }).__rec;
+    assert.equal(distRec.connectedTo[0], graph.distortionToneFilter);
+    assert.equal(
+      (graph.distortionToneFilter as unknown as { __rec: MockNodeRecord }).__rec.connectedTo[0],
+      graph.groupBus,
+    );
+
+    // BD octaves, SD decay setter, CP/CH/OH post-filters
+    const bd = graph.createBD();
+    assert.equal(((bd as unknown as { __rec: MockNodeRecord }).__rec.options as { octaves: number }).octaves, 5.2);
+
+    const sd = graph.createSD();
+    assert.equal(sd.noiseSynth.envelope.decay, 0.16);
+    assert.ok(Math.abs(sd.bodySynth.envelope.decay - 0.19) < 1e-9);
+
+    const cp = graph.createCP();
+    assert.equal(cp.envelope.attack, 0.0045);
+    const cpFilter = (cp as unknown as { __rec: MockNodeRecord }).__rec.connectedTo[0] as {
+      frequency: { value: number };
+      __rec: MockNodeRecord;
+    };
+    assert.equal(cpFilter.frequency.value, 7500);
+    cp.toDestination();
+    assert.equal(cpFilter.__rec.toDestCalls, 1);
+    cp.dispose();
+    assert.equal(cpFilter.__rec.disposed, true);
+
+    const ch = graph.createCH();
+    const chOpts = (ch as unknown as { __rec: MockNodeRecord }).__rec.options as Record<string, unknown>;
+    assert.equal(chOpts.volume, -6);
+    assert.equal(ch.envelope.attack, 0.0025);
+    assert.equal(chOpts.resonance, 3100);
+    assert.equal(chOpts.octaves, 0.72);
+    const ohOpts = (graph.createOH() as unknown as { __rec: MockNodeRecord }).__rec.options as Record<string, unknown>;
+    assert.equal(ohOpts.volume, -6);
+    assert.equal(ohOpts.resonance, 3100);
+    assert.equal(ohOpts.octaves, 0.72);
+    const chFilter = (ch as unknown as { __rec: MockNodeRecord }).__rec.connectedTo[0] as {
+      frequency: { value: number };
+      __rec: MockNodeRecord;
+    };
+    assert.equal(chFilter.frequency.value, 11200);
+    ch.detune.value = 123;
+    ch.envelope.decay = 0.09;
+    assert.equal(ch.note, 'G3');
+    const dummyDest = { id: 'dest' };
+    ch.connect(dummyDest);
+    assert.equal(chFilter.__rec.connectedTo.at(-1), dummyDest);
+    ch.dispose();
+    assert.equal(chFilter.__rec.disposed, true);
+
+    // RC renderDrumBuffer passes velocity 1.0 (not 4.0)
+    const playCalls: Array<{ velocity: number }> = [];
+    const origPlayDrum = graph.playDrum.bind(graph);
+    graph.playDrum = (inst, time, velocity) => {
+      playCalls.push({ velocity });
+      origPlayDrum(inst, time, velocity);
+    };
+    await graph.renderDrumBuffer('RC');
+    assert.equal(playCalls[0]?.velocity, 1.0);
+
+    // Offline CH render must not choke the live OH player
+    const ohPlayer = graph.players.OH as unknown as {
+      fadeOut: number;
+      state: string;
+      calls: Array<{ method: string; args: unknown[] }>;
+    };
+    const ohLive = graph.devices.instruments.OH as unknown as {
+      calls: Array<{ method: string; args: unknown[] }>;
+    };
+    ohPlayer.state = 'started';
+    await graph.renderDrumBuffer('CH');
+    assert.equal(ohPlayer.calls.filter((c) => c.method === 'stop').length, 0);
+    assert.equal(ohLive.calls.filter((c) => c.method === 'triggerRelease').length, 0);
+    graph.playDrum = origPlayDrum;
+
+    // chokeOpenHat: stops OH player only when started, sets fadeOut = 0.008, releases live OH
+    ohPlayer.state = 'stopped';
+    graph.chokeOpenHat(1.5);
+    assert.equal(ohPlayer.fadeOut, 0.008);
+    assert.equal(ohPlayer.calls.filter((c) => c.method === 'stop').length, 0);
+    assert.equal(ohLive.calls.filter((c) => c.method === 'triggerRelease').length, 1);
+
+    ohPlayer.state = 'started';
+    graph.playDrum(graph.devices.instruments.CH as never, 2.0, 0.8);
+    assert.equal(ohPlayer.fadeOut, 0.008);
+    assert.deepEqual(ohPlayer.calls.at(-1), { method: 'stop', args: [2.0] });
+    assert.deepEqual(ohLive.calls.at(-1), { method: 'triggerRelease', args: [2.0] });
+  } finally {
+    if (prevTone === undefined) {
+      delete (globalThis as Record<string, unknown>).Tone;
+    } else {
+      (globalThis as Record<string, unknown>).Tone = prevTone;
+    }
+  }
+});

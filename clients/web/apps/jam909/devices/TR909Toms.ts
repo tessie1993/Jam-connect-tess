@@ -89,7 +89,7 @@ export class TR909TomVoice {
       octaves: 2.2,
       oscillator: { type: 'triangle' },
       envelope: {
-        attack: 0.002,
+        attack: 0.003,
         decay: this.decayDuration,
         sustain: 0,
         release: 0.05,
@@ -102,7 +102,7 @@ export class TR909TomVoice {
       octaves: 2.2,
       oscillator: { type: 'triangle' },
       envelope: {
-        attack: 0.002,
+        attack: 0.003,
         decay: this.decayDuration,
         sustain: 0,
         release: 0.05,
@@ -113,18 +113,18 @@ export class TR909TomVoice {
 
     // 3. Stick click transient (bandpass noise burst)
     this.click = new Tone.NoiseSynth({
-      noise: { type: 'white' },
+      noise: { type: 'pink' },
       envelope: {
-        attack: 0.001,
+        attack: 0.002,
         decay: 0.012,
         sustain: 0,
         release: 0.01,
       },
     });
     this.clickFilter = new Tone.Filter({
-      frequency: 2400,
+      frequency: 1850,
       type: 'bandpass',
-      Q: 2.0,
+      Q: 1.4,
     });
     this.clickGain = new Tone.Gain(this.profile.clickGain);
     this.click.chain(this.clickFilter, this.clickGain);

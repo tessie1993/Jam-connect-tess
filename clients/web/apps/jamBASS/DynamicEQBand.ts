@@ -45,7 +45,9 @@ export interface DynamicEQBandOptions extends Partial<DynamicEQBandConfig> {
 export interface JamBassNumericParam {
   value: number;
   setValueAtTime?(value: number, time: number): void;
+  setTargetAtTime?(value: number, startTime: number, timeConstant: number): void;
   cancelScheduledValues?(time: number): void;
+  cancelAndHoldAtTime?(time: number): void;
   linearRampToValueAtTime?(value: number, endTime: number): void;
   exponentialRampToValueAtTime?(value: number, endTime: number): void;
   rampTo?(value: number, rampTime: number): void;
@@ -73,7 +75,31 @@ export interface JamBassFollowerNode extends ToneAudioNodeLike {
 
 export interface JamBassScalarNode extends ToneAudioNodeLike {
   value: number;
+  rampTo?(value: number, rampTime: number): void;
+  setTargetAtTime?(value: number, startTime: number, timeConstant: number): void;
   dispose(): void;
+}
+
+export const EQ_PARAM_RAMP_SEC = 0.015;
+
+export function smoothSetParam(
+  param: {
+    value: number;
+    rampTo?: (value: number, rampTime: number) => void;
+    setTargetAtTime?: (value: number, startTime: number, timeConstant: number) => void;
+  },
+  value: number,
+  rampSec = EQ_PARAM_RAMP_SEC,
+): void {
+  if (typeof param.rampTo === 'function') {
+    param.rampTo(value, rampSec);
+  } else if (typeof param.setTargetAtTime === 'function') {
+    const now =
+      typeof Tone !== 'undefined' && typeof Tone.now === 'function' ? Math.max(0, Tone.now()) : 0;
+    param.setTargetAtTime(value, now, Math.max(0.001, rampSec / 3));
+  } else {
+    param.value = value;
+  }
 }
 
 export interface JamBassWaveformNode extends ToneAnalyserLike {
@@ -197,7 +223,7 @@ export class DynamicEQBand {
   set frequency(val: number) {
     this._frequency = Math.max(MIN_FREQ, Math.min(MAX_FREQ, val));
     if (this.nodesInitialized && this.input) {
-      this.input.frequency.value = this._frequency;
+      smoothSetParam(this.input.frequency, this._frequency);
     }
   }
 
@@ -217,7 +243,7 @@ export class DynamicEQBand {
   set Q(val: number) {
     this._Q = Math.max(0.2, Math.min(12, val));
     if (this.nodesInitialized && this.input) {
-      this.input.Q.value = this._Q;
+      smoothSetParam(this.input.Q, this._Q);
     }
   }
 
@@ -227,7 +253,7 @@ export class DynamicEQBand {
   set defaultGain(db: number) {
     this._defaultGain = Math.max(-18, Math.min(18, db));
     if (this.nodesInitialized && !this._bypass && this.baseGain) {
-      this.baseGain.value = this._defaultGain;
+      smoothSetParam(this.baseGain, this._defaultGain);
     }
   }
 
@@ -237,7 +263,7 @@ export class DynamicEQBand {
   set sidechainAmount(db: number) {
     this._sidechainAmount = Math.max(-24, Math.min(24, db));
     if (this.nodesInitialized && !this._bypass && this.amount) {
-      this.amount.value = this._sidechainAmount;
+      smoothSetParam(this.amount, this._sidechainAmount);
     }
   }
 
@@ -247,7 +273,7 @@ export class DynamicEQBand {
   set sidechainDrive(val: number) {
     this._sidechainDrive = Math.max(0.2, Math.min(4.0, val));
     if (this.nodesInitialized && this.sidechainInput) {
-      this.sidechainInput.gain.value = this._sidechainDrive;
+      smoothSetParam(this.sidechainInput.gain, this._sidechainDrive);
     }
   }
 
@@ -274,8 +300,8 @@ export class DynamicEQBand {
   set bypass(flag: boolean) {
     this._bypass = Boolean(flag);
     if (this.nodesInitialized && this.baseGain && this.amount) {
-      this.baseGain.value = this._bypass ? 0 : this._defaultGain;
-      this.amount.value = this._bypass ? 0 : this._sidechainAmount;
+      smoothSetParam(this.baseGain, this._bypass ? 0 : this._defaultGain);
+      smoothSetParam(this.amount, this._bypass ? 0 : this._sidechainAmount);
     }
   }
 
