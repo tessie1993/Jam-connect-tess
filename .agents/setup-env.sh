@@ -130,3 +130,21 @@ fi
 if command -v cargo >/dev/null 2>&1 && [ -f "Cargo.lock" ]; then
   cargo fetch --locked
 fi
+
+# 8. Antigravity CLI (agy) and Graphify plugin.
+ensure_bashrc_export 'export PATH="${HOME}/.local/bin:${PATH}"'
+export PATH="${HOME}/.local/bin:${PATH}"
+
+if ! command -v agy >/dev/null 2>&1; then
+  curl -fsSL https://antigravity.google/cli/install.sh | bash
+fi
+
+if command -v agy >/dev/null 2>&1; then
+  INSTALLED_AGY_PLUGINS="$(agy plugin list --json 2>/dev/null || true)"
+  if ! printf '%s\n' "${INSTALLED_AGY_PLUGINS}" | grep -Eq '"name"[[:space:]]*:[[:space:]]*"graphify"'; then
+    agy plugin install graphify@antigravity-plugins-partners 2>/dev/null \
+      || agy plugin install https://github.com/Graphify-Labs/graphify-antigravity \
+      || { [ -d /opt/antigravity/plugins/graphify ] && agy plugin install /opt/antigravity/plugins/graphify; }
+  fi
+  agy plugin enable graphify >/dev/null 2>&1 || true
+fi
